@@ -1023,10 +1023,10 @@ export function PluginsPane({ line, sub = null, query, onQuery, projectId, opene
             <GroupList items={packRows} />
           </Shelf>
         ) : null}
-        {nothing ? (line === 'mine' ? <Empty text={t('social.savedNone')} action={{ label: t('assetDrawer.place_featured'), run: () => showPluginsLine('featured') }} />
-          : line === 'packs' ? <Empty text={t('desktopNavigation.libPacksNone')} action={{ label: t('assetDrawer.getMore'), run: () => openPlugins({ line: 'assets' }) }} />
+        {nothing ? (line === 'mine' ? <Empty text={t('social.savedNone')} action={studioHost?.no996 ? undefined : { label: t('assetDrawer.place_featured'), run: () => showPluginsLine('featured') }} />
+          : line === 'packs' ? <Empty text={t('desktopNavigation.libPacksNone')} action={studioHost?.no996 ? undefined : { label: t('assetDrawer.getMore'), run: () => openPlugins({ line: 'assets' }) }} />
           : <Empty text={t(q || state !== 'all' ? 'desktopNavigation.libToolsNoneHere' : 'assetDrawer.mineNone')}
-            action={q || state !== 'all' ? undefined : { label: t(sort === 'skills' ? 'assetDrawer.tab_skills' : 'assetDrawer.tab_plugins'),
+            action={studioHost?.no996 || q || state !== 'all' ? undefined : { label: t(sort === 'skills' ? 'assetDrawer.tab_skills' : 'assetDrawer.tab_plugins'),
               run: () => openPlugins(sort === 'skills' ? { line: 'skills' } : { line: 'plugins', sub: sort }) }} />) : null}
       </PluginsPage>
     );

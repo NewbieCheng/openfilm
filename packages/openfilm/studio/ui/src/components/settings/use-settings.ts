@@ -17,5 +17,14 @@ export function useSettings() {
     window.addEventListener(OPEN_SETTINGS_EVENT, open);
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, open);
   }, []);
+  /* no996-editor: account panel deep-links into settings (e.g. third-party API). */
+  React.useEffect(() => {
+    const onNavigate = (event: Event) => {
+      const detail = (event as CustomEvent<{ section?: SettingsSection }>).detail;
+      if (detail?.section) setSection(detail.section);
+    };
+    window.addEventListener('no996:navigate-settings', onNavigate);
+    return () => window.removeEventListener('no996:navigate-settings', onNavigate);
+  }, []);
   return [section, setSection] as const;
 }

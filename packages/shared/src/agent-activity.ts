@@ -42,6 +42,7 @@ export const AGENT_ACTS = [
   'files.search',
   'files.edit',
   'command.run',
+  'tool.call',
   /* Asking the person a question (see publicAsk): only the question and its options are shown. */
   'chat.ask',
   /* Anything not recognized (rule ① above). */

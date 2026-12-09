@@ -13,11 +13,12 @@ import { keyedLine } from 'openfilm/studio-ui/lib/menu-keys.ts';
 import { ConfirmDialog } from 'openfilm/studio-ui/components/ConfirmDialog.tsx';
 import menu from 'openfilm/studio-ui/components/WorkspaceMenu.module.css';
 
-/** What a conversation's menus do: rename, pin, archive. */
+/** What a conversation's menus do: rename, pin, archive, delete for good. */
 interface SessionActions {
   onRenameSession?: (id: string, title: string) => void;
   onPinSession?: (id: string, pinned: boolean) => void;
   onArchiveSession?: (id: string, archived: boolean) => void;
+  onDeleteSession?: (id: string) => void;
 }
 
 /** A title being renamed, in place: Enter or leaving keeps it, Esc lets it go (`onDone(null)`). */
@@ -168,8 +169,8 @@ export function ConversationTitle({ sessionId, title, pinned, unread, archived =
       <div className="ml-auto flex shrink-0 items-center gap-0.5">
         {onNew ? <Tooltip label={t('projectMenu.newSession')} side="bottom">
           <button type="button" data-conversation-new aria-label={t('projectMenu.newSession')} onClick={onNew}
-            className="grid h-[26px] w-[26px] place-items-center rounded-md text-[var(--text-muted)] outline-none hover:bg-[var(--bg-hover)] hover:text-[var(--text)] focus-visible:shadow-[inset_0_0_0_1px_var(--accent)]">
-            <NewChatIcon size={16} aria-hidden />
+            className="flex h-[26px] shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-[var(--text-muted)] outline-none hover:bg-[var(--bg-hover)] hover:text-[var(--text)] focus-visible:shadow-[inset_0_0_0_1px_var(--accent)]">
+            <NewChatIcon size={15} aria-hidden /><span>{t('projectMenu.newSession')}</span>
           </button>
         </Tooltip> : null}
         <Popover bare align="end" open={more.open} onOpenChange={more.setOpen} trigger={
@@ -214,7 +215,7 @@ export function ConversationTitle({ sessionId, title, pinned, unread, archived =
 
 export function ConversationManager({
   sessions, currentSessionId, running, dismissSidebar,
-  onSelectSession, onNewSession, onRenameSession, onPinSession, onArchiveSession,
+  onSelectSession, onNewSession, onRenameSession, onPinSession, onArchiveSession, onDeleteSession,
 }: SessionActions & {
   sessions: ProjectSessionItem[];
   currentSessionId: string;
@@ -254,7 +255,7 @@ export function ConversationManager({
         }}>
         <SessionHistory sessions={sessions} currentSessionId={currentSessionId} running={running}
           onSelectSession={session => { dismissSidebar(); onSelectSession(session); }}
-          onRenameSession={onRenameSession} onPinSession={onPinSession} onArchiveSession={onArchiveSession}>
+          onRenameSession={onRenameSession} onPinSession={onPinSession} onArchiveSession={onArchiveSession} onDeleteSession={onDeleteSession}>
           <button type="button" className={menu.newButton}
             onClick={() => { if (onNewSession()) dismissSidebar(); else setAlreadyNew(true); }}>
             <NewChatIcon size={13} strokeWidth={2} aria-hidden /><span>{t('projectMenu.newSession')}</span>
@@ -268,11 +269,12 @@ export function ConversationManager({
 
 const ROW_BTN = menu.iconButton;
 
-function SessionRow({ item, label, active, running, onSelect, onRenameSession, onPinSession, onArchiveSession }: SessionActions & {
+function SessionRow({ item, label, active, running, onSelect, onRenameSession, onPinSession, onArchiveSession, onDeleteSession }: SessionActions & {
   item: ProjectSessionItem; label: string; active: boolean; running: boolean; onSelect: () => void;
 }) {
   const t = useT();
   const [renaming, setRenaming] = React.useState(false);
+  const [confirming, setConfirming] = React.useState(false);
   const icon = item.pinned ? <Pin size={13} className={menu.rowIcon} /> : <MessageCircle size={13} className={menu.rowIcon} />;
   return (
     <div className={`group ${menu.row} ${active ? menu.active : ''} ${renaming ? menu.editing : ''}`}>
@@ -310,6 +312,17 @@ function SessionRow({ item, label, active, running, onSelect, onRenameSession, o
               <button type="button" aria-label={t(item.archived ? 'projectMenu.unarchive' : 'projectMenu.archive')} onMouseDown={keepFocus}
                 disabled={running && !item.archived} onClick={() => onArchiveSession(item.id, !item.archived)} className={ROW_BTN}>
                 {item.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
+              </button>
+            </Tooltip>
+          ) : null}
+          {onDeleteSession ? (
+            <Tooltip label={t(confirming ? 'projectMenu.deleteConfirm' : 'projectMenu.delete')} side="bottom">
+              <button type="button" data-session-delete={item.id}
+                aria-label={t(confirming ? 'projectMenu.deleteConfirm' : 'projectMenu.delete')}
+                onMouseDown={keepFocus} disabled={running}
+                onClick={() => { if (!confirming) { setConfirming(true); return; } setConfirming(false); onDeleteSession(item.id); }}
+                className={`${ROW_BTN} ${confirming ? 'text-[var(--danger,#ef4444)]' : ''}`}>
+                <Trash2 size={13} />
               </button>
             </Tooltip>
           ) : null}

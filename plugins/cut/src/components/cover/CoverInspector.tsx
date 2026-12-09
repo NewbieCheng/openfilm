@@ -145,7 +145,7 @@ function LookWord({ name, value, onSet }: { name: string; value: string; onSet: 
       <span className="text-[11.5px] text-[var(--text-faint)]">{name}</span>
       <textarea value={draft} rows={draft.length > 16 ? 2 : 1} onChange={(e) => setDraft(e.target.value)} onBlur={() => { if (draft !== value) onSet(draft); }}
         onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); (e.target as HTMLTextAreaElement).blur(); } }} data-cover-word={name}
-        className="resize-none rounded-[8px] bg-[var(--bg-field)] px-3 py-2 text-[13px] leading-snug text-[var(--text)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--accent)]" />
+        className="resize-none rounded-[8px] bg-[var(--bg-field)] px-3 py-2 text-[13px] leading-snug text-[var(--text)] outline-none ring-1 ring-[var(--border)]" />
     </label>
   );
 }
