@@ -13,7 +13,7 @@ import { useLanguage, useT } from '@/i18n';
 import { RELEASE, WHATS_NEW_EVENT, compareVersions, releaseNotes, type NoteKind, type ReleaseNotes } from '@/lib/whats-new';
 
 /* every version's notes: the changelog, as releases are no longer GitHub's */
-const CHANGELOG = 'https://github.com/openfilm/openfilm/blob/main/packages/openfilm/CHANGELOG.md';
+const CHANGELOG = 'https://github.com/NewbieCheng/openfilm/blob/main/packages/openfilm/CHANGELOG.md';
 const KINDS: readonly NoteKind[] = ['new', 'improved', 'fixed'];
 const KIND_ICON: Record<NoteKind, React.ReactNode> = {
   new: <Sparkles size={14} aria-hidden />,

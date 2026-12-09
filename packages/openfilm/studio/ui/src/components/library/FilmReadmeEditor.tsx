@@ -254,7 +254,7 @@ function LinkArticle({ onPick, onClose }: { onPick: (post: Pick<ReadmePost, 'tit
       <form className={styles.pickLink} onSubmit={(e) => { e.preventDefault(); fromLink(); }}>
         <label htmlFor="film-article-link">{t('filmPublish.articleByLink')}</label>
         <span>
-          <input id="film-article-link" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://openfilm.dev/tutorials/…" spellCheck={false} data-film-article-link="" />
+          <input id="film-article-link" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://no996.ai/tutorials/…" spellCheck={false} data-film-article-link="" />
           <button type="submit" className={styles.secondary} disabled={!linked}>{t('filmPublish.articleLinkIt')}</button>
         </span>
         {link.trim() && !linked ? <small className={styles.warn}>{t('filmPublish.articleBadLink')}</small> : null}

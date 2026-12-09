@@ -149,7 +149,7 @@ export function docToMarkdown(blocks: readonly DocBlock[]): string {
           const film = String(b.props?.film ?? '');
           const dot = film.indexOf('.');
           const [owner, name] = dot > 0 ? [film.slice(0, dot), film.slice(dot + 1)] : ['openfilm', film];
-          if (name) out.push(`[${escape(String(b.props?.title || name))}](https://openfilm.dev/films/${owner}/${name})`);
+          if (name) out.push(`[${escape(String(b.props?.title || name))}](/films/${owner}/${name})`);
           break;
         }
         case 'compare': for (const key of ['before', 'after'] as const) if (typeof b.props?.[key] === 'string' && b.props[key]) out.push(`![${escape(String(b.props?.[`${key}Label`] ?? ''))}](${b.props[key] as string})`); break;

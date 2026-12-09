@@ -10,7 +10,7 @@ test('the article a 说明 goes with is its last paragraph that is only a link t
   });
   /* a link inside a sentence, or to anything but a post, is the 说明's own */
   assert.equal(splitReadme('看[这篇](https://openfilm.dev/tutorials/river/a)。').post, null);
-  assert.equal(splitReadme('[站点](https://openfilm.dev/films/river/a)').post, null);
+  assert.equal(splitReadme('[站点](/films/river/a)').post, null);
   assert.deepEqual(splitReadme('只有字'), { body: '只有字', post: null });
 });
 

@@ -209,7 +209,7 @@ export const SERVICE_VERBS: ProviderVerb[] = ['tts', 'sts', 'music', 'sfx', 'asr
 
 /** Each provider's website, as its card links it. */
 /** OpenFilm's own website (its account's pages); every other service's is its plugin's (`site`, siteOf). */
-export const PROVIDER_SITES: Readonly<Record<string, string>> = { openfilm: 'openfilm.dev' };
+export const PROVIDER_SITES: Readonly<Record<string, string>> = {};
 
 async function call<T = ProvidersState>(path: string, init?: { method?: string; json?: unknown; signal?: AbortSignal }): Promise<T> {
   const res = await fetch(`/api/providers${path}`, {

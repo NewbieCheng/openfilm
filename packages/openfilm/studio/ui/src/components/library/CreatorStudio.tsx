@@ -44,7 +44,7 @@ const SECTIONS: ReadonlyArray<{ id: StudioSection; icon: IconComponent; go: () =
 /* how a work stands, as 作品管理 writes it (its dot in its colour) */
 const STATE = 'inline-flex items-center gap-1.5 whitespace-nowrap text-[13px] before:h-1.5 before:w-1.5 before:shrink-0 before:rounded-full';
 /* the person's page in the Community, as its link is shared */
-const profileLink = (name: string) => `https://openfilm.dev/@${name}`;
+const profileLink = (name: string) => `/community/@${name}`;
 
 /** The studio's frame: its side (who, Publish, the sections), then the section shown, its name over it and its `actions` at its right (`noHead`: a work's own page, which has its own). */
 export function CreatorStudio({ section, profile, title, note, actions, noHead = false, children }: {
