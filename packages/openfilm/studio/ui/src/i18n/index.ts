@@ -75,8 +75,9 @@ export function languageFor(asked: readonly string[]): Language {
 function savedChoice(): LanguageChoice {
   try {
     const value = localStorage.getItem(KEY);
-    return LANGUAGES.some((l) => l.code === value) ? value as Language : 'system';
-  } catch { return 'system'; }
+    if (value === 'system') return 'system';
+    return LANGUAGES.some((l) => l.code === value) ? value as Language : 'zh-CN';
+  } catch { return 'zh-CN'; }
 }
 
 function current(): Language {
@@ -129,8 +130,7 @@ if (typeof window !== 'undefined') {
 
 export function setLanguageChoice(choice: LanguageChoice) {
   try {
-    if (choice === 'system') localStorage.removeItem(KEY);
-    else localStorage.setItem(KEY, choice);
+    localStorage.setItem(KEY, choice);
   } catch { /* not kept past this page */ }
   apply();
 }

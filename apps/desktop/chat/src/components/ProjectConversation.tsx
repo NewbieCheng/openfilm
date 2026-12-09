@@ -272,15 +272,12 @@ const ConversationTurn = React.memo(function ConversationTurn({
   /* Finished (not live, not still running): the changes card and footer go below */
   const settled = !live && entry.status !== 'active';
   const running = entry.status === 'active';
-  /* its file list shown, which holds the last turn's Undo (the footer's otherwise) */
-  const listed = Boolean(settled && showChanges && entry.fileChanges?.length);
-  /* the last turn's Undo, at the head of its file list (App: asked on the composer first); an earlier turn has none
-     (River, 2026-12-04: only the latest message has an Undo button) */
-  const undo = React.useContext(TurnUndoContext);
-  // Leave the latest reply in place when it finishes. Older turns open with their process folded.
-  const watched = React.useRef(live);
+  // The saved-transcript fallback still needs to distinguish turns watched live.
+  // This is independent of whether the activity disclosure is open.
+  const watched = React.useRef(live || running);
   if (live || running) watched.current = true;
-  const collapsed = settled && (!isLast || !watched.current);
+  /* an earlier turn's changes undone from its file list (App: asked on the composer first) */
+  const revert = React.useContext(TurnRevertContext);
   const items = React.useMemo(
     () => (live ? liveTranscript : preferTranscript(lastLive.current ?? [], storedItems ?? [])),
     // lastLive only changes while live, and live is in the deps.
@@ -366,7 +363,7 @@ const ConversationTurn = React.memo(function ConversationTurn({
       {/* The agent's side is a block of its own: hovering it (not the whole turn) shows the line below */}
       <div className="group/reply flex min-w-0 flex-col gap-2 empty:hidden">
       {/* What the agent did. Fully open while running; for turns you didn't watch, the process folds to one line and the answer stands out. */}
-      <TurnBody rows={rows} collapsed={collapsed} {...(entry.durationMs ? { durationMs: entry.durationMs } : {})}
+      <TurnBody rows={rows} {...(entry.durationMs ? { durationMs: entry.durationMs } : {})}
         status={running ? <StatusLine items={rows ?? NO_ROWS} fallback={liveActivity} ownAgent={entry.agent === 'byok' || entry.agent === 'openfilm'} /> : null} />
       {/* Only for older turns you didn't watch (after a reload, scrolling back). The turn you watched has its
           process in hand, even with no rows (stopped right after sending), and never says "loading": that line
@@ -392,12 +389,12 @@ const ConversationTurn = React.memo(function ConversationTurn({
 
       {/* What this turn changed in the project's files, as a coding agent's app lists them (Settings → Developer
           turns it off). No "version N · switch to it" link: going back belongs to the top bar's history. */}
-      {listed ? (
-        <FileChangesList changes={entry.fileChanges!} undone={entry.changesUndone === true}
-          onUndo={isLast && !running && entry.undoable && undo ? () => undo(entry) : undefined} />
+      {settled && showChanges && entry.fileChanges?.length ? (
+        <FileChangesList changes={entry.fileChanges} undone={entry.changesUndone === true}
+          onUndo={!isLast && !running && entry.undoable && revert ? () => revert(entry) : undefined} />
       ) : null}
 
-      <TurnFooter entry={entry} items={items} running={running} last={isLast} listed={listed} />
+      <TurnFooter entry={entry} items={items} running={running} last={isLast} />
       </div>
     </div>
   );
@@ -510,24 +507,19 @@ function TurnAttachments({ items }: { items: TurnAttachment[] }) {
 /**
  * The agent's side of a turn.
  *
- * The latest turn stays open as you watch it. In the history, everything before the last piece of work
- * (actions, narration, thinking, plans) becomes one line,
- * "Worked 3m 40s · 14 steps", opened on click; its final paragraphs are the answer and stay out as text.
- * Unfolded, a two-minute turn is thirty or forty rows with the conclusion at the bottom, and scrolling back
- * means reading each turn top to bottom to find what it said.
+ * Activity stays folded by default, live and in history. The final prose and
+ * the live/approval status remain outside the disclosure.
  */
 function TurnBody({
   rows,
-  collapsed,
   durationMs,
   status,
 }: {
   rows: AgentActivityItem[] | null;
-  collapsed: boolean;
   durationMs?: number;
   status: React.ReactNode;
 }) {
-  const split = React.useMemo(() => (rows && collapsed ? answerStart(rows) : -1), [rows, collapsed]);
+  const split = React.useMemo(() => (rows ? answerStart(rows) : -1), [rows]);
   const work = React.useMemo(() => (rows && split >= 0 ? rows.slice(0, split) : null), [rows, split]);
   const answer = React.useMemo(() => (rows && split >= 0 ? rows.slice(split) : null), [rows, split]);
   // Loading/error feedback is separate and never hides an existing reply.
@@ -548,6 +540,7 @@ function TurnBody({
     <div className="min-w-0 w-full">
       <WorkSummary items={work} {...(durationMs ? { durationMs } : {})} />
       {answer.length ? <AgentActivityList items={answer} keyPrefix="answer" /> : null}
+      {status}
     </div>
   );
 }
@@ -564,9 +557,12 @@ function WorkSummary({ items, durationMs }: { items: AgentActivityItem[]; durati
   const anchorTop = React.useRef<number | null>(null);
   const [open, setOpen] = React.useState(false);
   const steps = countedSteps(items);
+  const plan = items.findLast(item => item.kind === 'plan')?.plan;
+  const progress = plan?.length ? t('turnFrame.plan').replace('{done}', String(plan.filter(task => task.status === 'completed').length)).replace('{total}', String(plan.length)) : null;
   const label = [
     durationMs ? t('turnFrame.worked').replace('{t}', formatWorkDuration(durationMs)) : null,
     steps === 1 ? t('turnFrame.oneStep') : steps > 1 ? t('turnFrame.steps').replace('{n}', String(steps)) : null,
+    progress,
   ].filter(Boolean).join(' · ') || t('turnFrame.thoughtShort');
 
   const toggle = () => {
@@ -600,7 +596,7 @@ function WorkSummary({ items, durationMs }: { items: AgentActivityItem[]; durati
       </button>
       {open ? (
         <div className="mt-1 border-l border-[var(--border)] pl-3">
-          <AgentActivityList items={items} keyPrefix="work" />
+          <AgentActivityList items={items} keyPrefix="work" expanded />
         </div>
       ) : null}
     </div>
@@ -645,7 +641,7 @@ function CopyButton({ text }: { text: string }) {
  * It appears on hover over the reply and keeps its space (h-6), independently of the status above it.
  * The time is how long ago; how long it worked is in the "Worked …" line.
  */
-function TurnFooter({ entry, items, running = false, last = false, listed = false }: { entry: ProjectVersion; items: TranscriptItem[] | null; running?: boolean; last?: boolean; listed?: boolean }) {
+function TurnFooter({ entry, items, running = false, last = false }: { entry: ProjectVersion; items: TranscriptItem[] | null; running?: boolean; last?: boolean }) {
   const t = useT();
   const locale = useUiLocale();
   const now = useMinuteTick();
@@ -688,7 +684,7 @@ function TurnFooter({ entry, items, running = false, last = false, listed = fals
       {entry.outcome === 'balance' && entry.balance?.url ? (
         <a href={entry.balance.url} target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-[var(--text)]">{t('balance.manage')}</a>
       ) : null}
-      {last && !running && entry.undoable && !listed ? <UndoButton entry={entry} /> : null}
+      {last && !running && entry.undoable ? <UndoButton entry={entry} /> : null}
     </div>
   );
 }
@@ -699,7 +695,13 @@ function TurnFooter({ entry, items, running = false, last = false, listed = fals
  */
 export const TurnUndoContext = React.createContext<((entry: ProjectVersion) => void) | null>(null);
 
-/** At the footer's end, when the turn's file list is not shown: undo this turn, once confirmed on the composer. */
+/**
+ * The conversation's way to undo what an earlier turn changed in the files, the turn kept (App: asked on the composer,
+ * then taken back by Studio, what changed since kept); none while one runs.
+ */
+export const TurnRevertContext = React.createContext<((entry: ProjectVersion) => void) | null>(null);
+
+/** At the footer's end: undo this turn, once confirmed on the composer. */
 function UndoButton({ entry }: { entry: ProjectVersion }) {
   const t = useT();
   const undo = React.useContext(TurnUndoContext);

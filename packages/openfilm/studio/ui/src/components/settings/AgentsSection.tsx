@@ -437,10 +437,10 @@ export function AgentsSection() {
   const helpError = helpAgent ? error?.id === help ? error.text : helpAgent.error ?? (helpAgent.problem ? `${t('settings.agents.unreadable')} ${helpAgent.problem}` : undefined) : undefined;
   const byId = (id: HostAgentId) => list.find((a) => a.id === id);
   /* always listed: Codex, Claude Code, OpenFilm and your own key; the others appear here once switched on */
-  const always = (['codex', 'claude', 'openfilm', 'byok'] as const).map(byId).filter((a): a is HostAgent => Boolean(a));
+  const always = (['codex', 'claude', 'openfilm', 'byok'] as const).filter(id => id !== 'openfilm' || !studioHost?.no996).map(byId).filter((a): a is HostAgent => Boolean(a));
   const others = list.filter((a) => OWN.includes(a.id) && !always.includes(a));
   const more = others.filter((a) => !a.shown).sort((a, b) => (MORE_ORDER[a.id] ?? 2) - (MORE_ORDER[b.id] ?? 2));
-  const openfilmAgent = byId('openfilm');
+  const openfilmAgent = studioHost?.no996 ? undefined : byId('openfilm');
   return (
     <SettingsPage note={t('settings.agents.intro')}>
       <div className="mb-3 flex justify-end gap-2">

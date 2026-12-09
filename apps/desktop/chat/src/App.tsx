@@ -8,22 +8,23 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { navigationSessions } from '../../src/session-navigation.mjs';
-import { ArrowDown, AtSign, BookOpenText, ChevronLeft, CornerDownLeft, Folder, Loader2, Paperclip, Play, Plus, Square, X } from 'lucide-react';
+import { ArrowDown, AtSign, Blocks, ChevronLeft, Coins, CornerDownLeft, Folder, Loader2, Mic, Paperclip, Play, Plus, Square, X } from 'lucide-react';
 import { buildPromptDisplay, type Turn } from '@openfilm/shared';
 import { useT, useUiLocale } from '@/i18n';
 import { AssetsIcon, ConversationManager, ConversationTitle } from '@/components/ConversationSessionBar';
-import { ProjectConversation, TurnUndoContext, primeStoredTranscript } from '@/components/ProjectConversation';
+import { ProjectConversation, TurnRevertContext, TurnUndoContext, primeStoredTranscript } from '@/components/ProjectConversation';
 import { ConversationMenuProvider, type ConversationTarget } from '@/components/ConversationMenu';
 import type { ProjectVersion } from '@/components/project-version';
 import { ProjectStarters } from '@/components/ProjectStarters';
+import { StarterPrompts } from '@/components/StarterPrompts';
 import { HomeChat } from '@/components/HomeChat';
 import { AttachmentPreview, type AttachmentPreviewItem } from '@/components/AttachmentPreview';
 import { ModelPopover } from '@/components/ModelPopover';
 import { Popover } from '@/components/Popover';
+import { BatchProgressPill, WorkModePill } from '@/components/WorkModePill';
 import { AddSkillDialog, type PickedSkill } from '@/components/AddSkill';
 import { SKILLS_CHANGED } from 'openfilm/studio-ui/lib/project-sources.ts';
-import { CardButton } from '@/components/ComposerCard';
-import { SpendAskCard } from '@/components/SpendAskCard';
+import { CardActions, CardButton, ComposerCard } from '@/components/ComposerCard';
 import { AgentPermissionCard } from '@/components/AgentPermissionCard';
 import { LocalAgentQuestionCard } from '@/components/TurnQuestionCard';
 import { Tooltip } from '@/components/Tooltip';
@@ -32,7 +33,6 @@ import { PromptEditor, PromptPill, PromptPillHoverContext, PromptPillRevealConte
 import { filesFromTransfer, transferHasFiles } from '@/lib/composer-attachments';
 import { PROMPT_PICTURES_MAX, attachedPictures, attachmentBlocker, formatFileSize, turnAttachments, useDesktopAttachments, type DesktopAttachment } from '@/lib/desktop-attachments';
 import { attachmentPill, attachmentsInText, attachmentWords, isAttachmentPill, projectFilePath, sentPill } from '@/lib/attachment-pills';
-import { messageQueue, queuedWords } from '@/lib/queued-messages';
 import { deriveProjectTurns } from '@/lib/project-versions';
 import { makePlaceholder, mergeAssetLists } from '@/lib/asset-lists';
 import { isEmptyBackgroundTurn } from '@/lib/unprompted';
@@ -54,6 +54,8 @@ import {
   restingItems,
   saveLocalAgentTurn,
   undoLocalAgentTurn,
+  applyLiveSessionOption,
+  attachLocalAgentSession,
   useAgentContext,
   useLocalAgentTurn,
   useRunningLocalTurns,
@@ -76,16 +78,18 @@ import { ModelConnectionDetails } from '@/components/ModelConnectionDetails';
 import { accountName, accountTrouble } from '@/lib/account-trouble';
 import { accountModel, accountModelOf, routeWithoutKey } from '@/lib/route-without-key';
 import { keptNote, ProjectFolderContext, readStudioProject } from '@/lib/studio-film';
-import { partsNote } from '@/lib/shown-part';
-import { partsLastChanged, usePartTabsOfChat } from '@/lib/part-tabs';
 import { studioRefsFromTransfer, transferHasStudioRefs } from '@/lib/studio-transfer';
 import { agentModelSummary, agentOptions, currentAgent, effectivePrefs, offeredOption, useLocalAgents } from '@/state/local-agent-store';
 import { useLiveActivityFromStore } from '@/lib/live-activity';
-import { loadLastSession, loadSessions, newSession, saveLastSession, updateSessions, useSessions } from '@/lib/local-sessions';
+import { readRequestedConversation, refreshChatSessions } from '@/lib/chat-store';
+import { MicRecorderError, ParentCaptureMissing, startMicRecorder, startParentRecorder, type DictationRecorder } from '@/lib/dictation';
+import { ContextUsage } from '@/components/ContextUsage';
+import { DictationWaveform } from '@/components/DictationWaveform';
+import { DictationNoticeToast } from '@/components/DictationNoticeToast';
+import { loadLastSession, loadSessions, newSession, saveLastSession, saveSessions } from '@/lib/local-sessions';
 import type { ProjectSessionItem } from '@/lib/project-sessions';
 import { conversationAgent, conversationAgentOverrides, conversationPrefs, conversationPrefsAfterTurn, keptPrefs } from '@/lib/conversation-agent';
-import { AGENT_DEFINITIONS, isAgentId } from '../../src/agent-definitions.mjs';
-import { agentMark } from '@/components/AgentIcons';
+import { isAgentId } from '../../src/agent-definitions.mjs';
 import type { TranscriptItem } from '@/lib/agent-transcript';
 import type { HostConversationEdit } from 'openfilm/studio-ui/lib/host.ts';
 import { app, type FfmpegState, type Project, type Reference, type ReferenceSelection, type SkillListing } from './app-bridge';
@@ -96,6 +100,7 @@ import { inChat } from './lib/chat-layer';
 import { escStopper } from './lib/esc-stop';
 import { chatTurns, dropChatTurns, putChatTurn, useProjectChat } from './lib/chat-store';
 import { givenAfter, pagesToSend } from './lib/skill-pages';
+import { switchesNote } from './lib/plugin-switches';
 import { ChatProjectContext, WaitingContext } from './lib/developer';
 
 const NO_ITEMS: TranscriptItem[] = [];
@@ -109,12 +114,7 @@ interface ChatMessage {
   refs: Reference[];
   files: Array<Omit<DesktopAttachment, 'file' | 'previewUrl'>>;
   skills: string[];
-  /** the project's parts it is for (their ids, lib/part-tabs): those it names, else those its conversation holds */
-  parts?: string[];
 }
-
-/** Messages written while a turn of their conversation ran, each sent once the turn before it ends (lib/queued-messages). */
-const queued = messageQueue<{ message: ChatMessage; files: DesktopAttachment[] }>();
 
 /** A stop during preparation leaves the original message ready to send when the task is continued. */
 type ChatTurn = Turn & { unsent?: ChatMessage; modelConnection?: ModelConnectionFailure };
@@ -165,7 +165,18 @@ export function App({ initialProject, initialSelection, initialFfmpeg }: {
   React.useEffect(() => app.onAddSkill?.(() => setAddingSkill(true)), []);
 
   /* the project's chat record, read from its folder before its conversation shows */
-  const chat = useProjectChat(project);
+  const chatReady = useProjectChat(project);
+  const [routeProject, setRouteProject] = React.useState(editingRouteProject);
+  React.useEffect(() => {
+    if (editingHost.openfilmHost?.name !== 'DSH') return undefined;
+    const followRoute = () => setRouteProject(editingRouteProject());
+    window.addEventListener(EDITING_REQUEST, followRoute);
+    followRoute();
+    return () => {
+      window.removeEventListener(EDITING_REQUEST, followRoute);
+    };
+  }, []);
+  const projectOnRoute = editingHost.openfilmHost?.name !== 'DSH' || !routeProject || project?.id === routeProject;
   const ffState = typeof ffmpeg === 'object' && ffmpeg ? ffmpeg : null;
   /* what Studio and its tools tell, as notices on the composer: each closed stays closed for what it said */
   const [closed, setClosed] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -175,7 +186,7 @@ export function App({ initialProject, initialSelection, initialFfmpeg }: {
   const banners = (
     <>
       {studioFailed ? notice(`studio:${studioFailed}`, 'error', t('banner.studioFailed').replace('{error}', studioFailed)) : null}
-      {ffmpeg === false ? notice('ffmpeg:missing', 'warn', <>{t('banner.ffmpegMissing')} <code className="font-mono">{navigator.platform.startsWith('Win') ? 'winget install ffmpeg' : /mac/i.test(navigator.platform) ? 'brew install ffmpeg' : 'sudo apt install ffmpeg'}</code></>) : null}
+      {ffmpeg === false ? notice('ffmpeg:missing', 'warn', <>{t('banner.ffmpegMissing')} <code className="font-mono">{navigator.platform.startsWith('Win') ? 'winget install ffmpeg' : 'brew install ffmpeg'}</code></>) : null}
       {ffState?.state === 'downloading' ? notice('ffmpeg:downloading', 'info', t('banner.ffmpegDownloading').replace('{n}', String(Math.round((ffState.progress ?? 0) * 100)))) : null}
       {ffState?.state === 'failed' ? notice(`ffmpeg:${ffState.message ?? ''}`, 'error', t('banner.ffmpegFailed').replace('{error}', ffState.message ?? '')) : null}
       {browser?.state === 'downloading' ? notice('browser:downloading', 'info', t('banner.browserDownloading')) : null}
@@ -194,21 +205,13 @@ export function App({ initialProject, initialSelection, initialFfmpeg }: {
       {/* shell.css owns the single line below the window's top bar. The seam on the right is the resize handle. */}
       <Divider />
       <div className="flex min-h-0 flex-1 flex-col">
-        {project && chat.state === 'ready'
+        {project && chatReady && projectOnRoute
           ? <ChatPane key={`${project.id}:${project.path}`} project={project} banners={banners} selection={selection && selection.projectId === project.id ? selection : null} assetsOpen={assetsOpen} assetsOverlay={assetsOverlay} />
           /* no project open (the window's home): a conversation begun here makes a folder of its own (HomeChat) */
           : !project && !/^\/projects\//.test(location.pathname) ? <HomeChat banners={banners} />
           : (
             <aside className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-panel)]">
-              {/* the project's record could not be read: said, with a way to read it again, and no composer, as a
-                  message sent now would be kept in a record that has none of its conversations (lib/chat-store) */}
-              {chat.state === 'failed' ? (
-                <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-[12px] text-[var(--text-muted)]">
-                  <span>{t('project.historyReadFailed')}</span>
-                  {chat.error ? <span className="max-w-full break-words text-[11px] text-[var(--text-faint)]">{chat.error}</span> : null}
-                  <button type="button" onClick={chat.retry} className="mt-1 underline underline-offset-2 hover:text-[var(--text)]">{t('project.retry')}</button>
-                </div>
-              ) : <div className="flex flex-1 items-center justify-center"><Loader2 size={16} className="animate-spin text-[var(--text-faint)]" /></div>}
+              <div className="flex flex-1 items-center justify-center"><Loader2 size={16} className="animate-spin text-[var(--text-faint)]" /></div>
               <div className="flex shrink-0 flex-col gap-2 px-4 pb-3 empty:hidden">{banners}</div>
             </aside>
           )}
@@ -224,34 +227,114 @@ export function App({ initialProject, initialSelection, initialFfmpeg }: {
 /** the app tells no placement: nothing to listen to */
 const noPlacementChange = () => () => {};
 
+type EditingRequest = { projectId: string; sessionId: string; requestId?: number };
+const editingHost = window as Window & { __no996PendingSession?: EditingRequest; openfilmHost?: { name?: string } };
+const EDITING_REQUEST = 'no996-openfilm:select-session';
+const editingRouteProject = () => /^\/projects\/([\w-]{6,40})\/?$/.exec(location.pathname)?.[1] ?? undefined;
 function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { project: Project; banners: React.ReactNode; selection: ReferenceSelection | null; assetsOpen: boolean; assetsOverlay: boolean }) {
   const t = useT();
   const projectKey = project.path;
 
-  /* ── sessions: the one list of the project's record (lib/chat-store), never a copy of it here, which a change
-     made from would write over conversations it did not have ── */
-  const sessions = useSessions(projectKey);
-  const [sessionId, setSessionId] = React.useState<string>(() => {
-    const last = loadLastSession(projectKey);
+  /* ── sessions ── */
+  const [sessions, setSessions] = React.useState<ProjectSessionItem[]>(() => loadSessions(projectKey));
+  const requestedForProject = () => editingHost.__no996PendingSession?.projectId === project.id ? editingHost.__no996PendingSession : undefined;
+  const [requested, setRequested] = React.useState(requestedForProject);
+  const [completedRequest, setCompletedRequest] = React.useState<EditingRequest>();
+  const [requestError, setRequestError] = React.useState<'missing' | 'archived' | 'unavailable' | null>(null);
+  const [requestAttempt, retryRequest] = React.useReducer((value: number) => value + 1, 0);
+  const [selectedSessionId, setSessionId] = React.useState<string>(() => {
+    if (requestedForProject()) return '';
     const list = loadSessions(projectKey);
+    const last = loadLastSession(projectKey);
     return last && list.some((s) => s.id === last) ? last : list[0]?.id ?? newSession().id;
   });
+  const sessionId = requested ? '' : selectedSessionId;
+  React.useEffect(() => {
+    if (requested) return;
+    if (sessionId) saveLastSession(projectKey, sessionId);
+    const exact = completedRequest?.sessionId === sessionId && editingHost.__no996PendingSession === completedRequest
+      ? completedRequest : undefined;
+    if (exact) editingHost.__no996PendingSession = undefined;
+    window.dispatchEvent(new CustomEvent('no996-openfilm:editing-shown', {
+      detail: { projectId: project.id, sessionId, ...(exact?.requestId ? { requestId: exact.requestId } : {}) },
+    }));
+  }, [project.id, projectKey, sessionId, requested, completedRequest]);
+  React.useEffect(() => {
+    const onSelect = () => {
+      setRequestError(null);
+      setRequested(requestedForProject());
+    };
+    window.addEventListener(EDITING_REQUEST, onSelect);
+    // Catch a request sent between the render and listener registration.
+    onSelect();
+    return () => window.removeEventListener(EDITING_REQUEST, onSelect);
+  }, [project.id]);
+  React.useEffect(() => {
+    if (!requested) return undefined;
+    let disposed = false;
+    const stillCurrent = () => !disposed && editingHost.__no996PendingSession === requested && editingRouteProject() === project.id;
+    void readRequestedConversation(projectKey, project.id, requested.sessionId, stillCurrent).then(result => {
+      if (!stillCurrent() || result === 'superseded') return;
+      if (result !== 'ready') { setRequestError(result); return; }
+      setSessions(loadSessions(projectKey));
+      setSessionId(requested.sessionId);
+      setCompletedRequest(requested);
+      setRequested(undefined);
+    }).catch(() => { if (stillCurrent()) setRequestError('unavailable'); });
+    return () => { disposed = true; };
+  }, [project.id, projectKey, requested, requestAttempt]);
   const shownSession = React.useRef(sessionId);
-  React.useEffect(() => { saveLastSession(projectKey, sessionId); }, [projectKey, sessionId]);
+
+  /* no996-editor: the sidebar outside this page (and Studio itself) can add or
+     delete a conversation while this list sits in state. Re-read on a slow tick and
+     when the window comes back, so both sides agree without a reload. A deleted
+     conversation that was open leaves the empty starter — it must not silently
+     jump to another conversation's turns. */
+  React.useEffect(() => {
+    let stopped = false;
+    const refresh = () => {
+      if (stopped) return;
+      void refreshChatSessions(projectKey).then((changed) => {
+        if (!changed || stopped) return;
+        const list = loadSessions(projectKey);
+        setSessions(list);
+        setSessionId((current) => (current && !list.some((entry) => entry.id === current) ? '' : current));
+      }).catch(() => { /* the next tick tries again */ });
+    };
+    const check = () => { if (document.visibilityState !== 'hidden') refresh(); };
+    const onDeleted = (event: Event) => {
+      if ((event as CustomEvent<{ projectId?: string }>).detail?.projectId === project.id) refresh();
+    };
+    const timer = window.setInterval(check, 10000);
+    document.addEventListener('visibilitychange', check);
+    window.addEventListener('no996-openfilm:conversation-deleted', onDeleted);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', check);
+      window.removeEventListener('no996-openfilm:conversation-deleted', onDeleted);
+    };
+  }, [project.id, projectKey]);
   const touchSession = React.useCallback((id: string, patch: (s: ProjectSessionItem) => Partial<ProjectSessionItem>) => {
-    updateSessions(projectKey, (list) => {
+    setSessions((list) => {
       const now = new Date().toISOString();
       const found = list.find((s) => s.id === id);
       const base = found ?? { ...newSession(), id };
       const next = { ...base, ...patch(base), updatedAt: now };
-      return [next, ...list.filter((s) => s.id !== id)];
+      const out = [next, ...list.filter((s) => s.id !== id)];
+      saveSessions(projectKey, out);
+      return out;
     });
   }, [projectKey]);
   /* renamed, pinned or archived: changed where it is, its day kept (touchSession's is for being talked in) */
   const editSession = React.useCallback((id: string, patch: Partial<ProjectSessionItem>) => {
-    updateSessions(projectKey, (list) => (list.some((s) => s.id === id)
-      ? list.map((s) => (s.id === id ? { ...s, ...patch } : s))
-      : [{ ...newSession(), id, ...patch }, ...list]));
+    setSessions((list) => {
+      const out = list.some((s) => s.id === id)
+        ? list.map((s) => (s.id === id ? { ...s, ...patch } : s))
+        : [{ ...newSession(), id, ...patch }, ...list];
+      saveSessions(projectKey, out);
+      return out;
+    });
   }, [projectKey]);
   /* the conversation shown is read: its unread mark (the sidebar's dot) goes as it is opened */
   React.useEffect(() => {
@@ -282,9 +365,6 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
   /** This turn is over: the Mac keeps it, the conversation shows it as it ended. */
   function settleLocalTurn(meta: LocalAgentTurnMeta, turn: LocalAgentTurn, patch: Partial<ChatTurn & TurnBalance>): ChatTurn {
     const id = meta.turnId;
-    /* stopped or failed: what was written to follow it waits for the person (none sent at once in its place) */
-    queued.ended(meta.projectId, meta.sessionId, patch.status === 'cancelled' ? 'stopped' : patch.status === 'error' ? 'failed' : 'done',
-      runningLocalTurns(meta.projectId).some((entry) => entry.sessionId === meta.sessionId && entry.id !== id));
     finishRunningLocalTurn(id);
     /* the model that answered, for an agent whose session names none (GitHub Copilot's): its footer says it */
     if (turn.model) patch = { ...patch, localAgent: { id: meta.agent, model: turn.model } };
@@ -370,18 +450,16 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
   const lastTurnAgent = asset?.sessionId === sessionId ? asset.localAgent?.id : undefined;
   const usedAgent = [overrides?.agent, lastTurnAgent].find((id): id is LocalAgentId => Boolean(id) && isAgentId(id));
   const agent = conversationAgent(usedAgent, la.roster, currentAgent(la));
-  /** an agent as the timeline tabs show it: its name and mark (none: the app's own) */
-  const agentWho = React.useCallback((id: string): { agent: string; mark?: NonNullable<ReturnType<typeof agentMark>> } => {
-    const mark = agentMark(id);
-    return { agent: isAgentId(id) ? AGENT_DEFINITIONS[id].name : id === 'byok' ? t('composer.agentOwnKey') : 'OpenFilm', ...(mark ? { mark } : {}) };
-  }, [t]);
   const agentPrefs = conversationPrefs(la.prefs, overrides?.agentPrefs);
   /** the agent or an option changed in the menu: kept on this conversation, once it has said something (a new one
       takes the pick); not a use of it, so it keeps its place in the list */
   const keepOnSession = React.useCallback((patch: (s: ProjectSessionItem) => Partial<ProjectSessionItem>) => {
-    updateSessions(projectKey, (list) => (list.some((s) => s.id === sessionId && s.turns > 0)
-      ? list.map((s) => (s.id === sessionId ? { ...s, ...patch(s) } : s))
-      : list));
+    setSessions((list) => {
+      if (!list.some((s) => s.id === sessionId && s.turns > 0)) return list;
+      const out = list.map((s) => (s.id === sessionId ? { ...s, ...patch(s) } : s));
+      saveSessions(projectKey, out);
+      return out;
+    });
   }, [projectKey, sessionId]);
 
   /* what an agent's command asks before it spends: above the composer, as the agent's own questions are */
@@ -394,6 +472,25 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
   const [scrolled, setScrolled] = React.useState(false);
   const tail = useTailSpacer(thread.viewport, thread.pinIfFollowing, active);
   const composerRef = React.useRef<PromptEditorHandle>(null);
+  React.useEffect(() => {
+    let active = true;
+    const stop = app.onCoverDraft?.(async (request) => {
+      const stillCurrent = () => active && request.isCurrent() && !!sessionId && request.projectId === project.id && shownSession.current === sessionId;
+      if (!stillCurrent() || !app.chat.authorizeCoverDraft) return false;
+      try { await app.chat.authorizeCoverDraft(project.path, sessionId, request.requestId); } catch { return false; }
+      const editor = composerRef.current;
+      if (!stillCurrent() || !editor) return false;
+      let result = editor.appendExternalDraft(request.text, false);
+      if (result === 'occupied') {
+        const zh = document.documentElement.lang.toLowerCase().startsWith('zh');
+        if (!window.confirm(zh ? '聊天框已有草稿。将新请求追加到现有草稿？取消会保留原文。' : 'The composer already has a draft. Append this request? Cancel keeps your existing draft.')) return false;
+        if (!stillCurrent()) return false;
+        result = editor.appendExternalDraft(request.text, true);
+      }
+      return result === 'inserted';
+    });
+    return () => { active = false; stop?.(); };
+  }, [project.id, project.path, sessionId]);
   /* the composer and what stands on it (a question, a permission): its height is all this view keeps while the assets
      are open, the drawer above meeting it */
   const composerBlockRef = React.useRef<HTMLDivElement>(null);
@@ -459,17 +556,135 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
   /* Skills and references open as typing `/` and `@` does, where the caret is */
   const typeTrigger = (char: '/' | '@') => { composerRef.current?.focus(); composerRef.current?.insertText(char); };
   const [dropping, setDropping] = React.useState(false);
+  /* no996-editor: files may be let go anywhere in the page, not only on the composer card */
+  const [pageDropping, setPageDropping] = React.useState(false);
   /** files of the project pointed at with @ (their pills turn back into their paths when sent) */
   const [fileRefs, setFileRefs] = React.useState<PromptReference[]>([]);
-  /* the project's parts as Studio's tabs (a film's timelines), two or more: where a message is for; one referenced with @ */
-  const parts = usePartTabsOfChat(project.id);
-  const partsNow = React.useRef(parts);
-  partsNow.current = parts;
   const followUpFilled = followUp.trim().length > 0;
   const latestDraft = React.useRef(followUp);
   latestDraft.current = followUp;
   /* the composer's button stops the turn while it runs, until something is written to send */
   const resumeWaiting = Boolean(asset && resumeRequests.current.has(asset.id));
+  const [dictationPhase, setDictationPhase] = React.useState<'idle' | 'recording' | 'transcribing'>('idle');
+  const [dictationNotice, setDictationNotice] = React.useState<{ text: string; action?: 'install' | 'settings' } | null>(null);
+  const recorderRef = React.useRef<DictationRecorder | null>(null);
+
+  React.useEffect(() => () => {
+    recorderRef.current?.abort();
+    recorderRef.current = null;
+  }, []);
+
+  const nativeAsr = (window as unknown as {
+    openfilmNative?: {
+      asr?: {
+        choiceGet?: (purpose?: string) => Promise<{ configured?: string; available?: boolean; reason?: string; message?: string }>;
+        install?: () => Promise<unknown>;
+        reportMicFailure?: (reason: MicRecorderError['reason']) => Promise<unknown>;
+        transcribeDictation?: (payload: { audioBase64: string; lang?: string }) => Promise<{ ok?: boolean; text?: string; noSpeech?: boolean; message?: string }>;
+      };
+    };
+  }).openfilmNative?.asr;
+
+  const stopAndTranscribeDictation = React.useCallback(async () => {
+    const rec = recorderRef.current;
+    recorderRef.current = null;
+    if (!rec) {
+      setDictationPhase('idle');
+      return;
+    }
+    setDictationPhase('transcribing');
+    try {
+      const { audioBase64, durationMs, rms } = await rec.stop();
+      if (durationMs < 300 || rms < 1e-4) {
+        setDictationNotice({ text: durationMs < 300 ? t('dictation.shortClip') : t('dictation.noSpeech') });
+        return;
+      }
+      if (!nativeAsr?.transcribeDictation) {
+        setDictationNotice({ text: t('dictation.missingModel'), action: 'settings' });
+        return;
+      }
+      const res = await nativeAsr.transcribeDictation({ audioBase64, lang: 'auto' });
+      if (!res?.ok) {
+        setDictationNotice({
+          text: res?.message || t('dictation.failed').replace('{reason}', 'error'),
+          action: 'settings',
+        });
+        return;
+      }
+      if (res.noSpeech || !res.text?.trim()) {
+        setDictationNotice({ text: t('dictation.noSpeech') });
+        return;
+      }
+      setDictationNotice(null);
+      composerRef.current?.appendDictation(res.text);
+    } catch (error) {
+      setDictationNotice({
+        text: t('dictation.failed').replace('{reason}', error instanceof Error ? error.message : String(error)),
+      });
+    } finally {
+      setDictationPhase('idle');
+    }
+  }, [nativeAsr, t]);
+
+  const toggleDictation = React.useCallback(async () => {
+    if (dictationPhase === 'transcribing') return;
+    if (dictationPhase === 'recording') {
+      await stopAndTranscribeDictation();
+      return;
+    }
+    setDictationNotice(null);
+    if (!nativeAsr?.choiceGet || !nativeAsr?.transcribeDictation) {
+      setDictationNotice({ text: t('dictation.missingModel'), action: 'settings' });
+      return;
+    }
+    try {
+      const decision = await nativeAsr.choiceGet('dictation');
+      if (typeof decision?.configured === 'string' && decision.configured.startsWith('remote:')) {
+        setDictationNotice({ text: t('dictation.localOnlyRemoteBlocked'), action: 'settings' });
+        return;
+      }
+      if (decision?.configured === 'off') {
+        setDictationNotice({ text: t('dictation.turnedOff'), action: 'settings' });
+        return;
+      }
+      if (!decision?.available) {
+        setDictationNotice({
+          text: decision?.message || t('dictation.missingModel'),
+          action: decision?.reason === 'MODEL_MISSING' ? 'install' : 'settings',
+        });
+        return;
+      }
+      // Capture runs in the DSH main frame (the only frame DSH's microphone
+      // policy grants); the panel hands the clip back over the message bridge.
+      // An explicit refusal from that host is the honest failure; silence means
+      // no host is listening (older plugin, standalone shell), so this frame
+      // still tries its own microphone as before.
+      let rec: DictationRecorder;
+      try {
+        rec = await startParentRecorder(() => { void stopAndTranscribeDictation(); });
+      } catch (error) {
+        if (!(error instanceof ParentCaptureMissing)) throw error;
+        rec = await startMicRecorder(() => { void stopAndTranscribeDictation(); });
+      }
+      recorderRef.current = rec;
+      setDictationPhase('recording');
+    } catch (error) {
+      recorderRef.current?.abort();
+      recorderRef.current = null;
+      setDictationPhase('idle');
+      if (error instanceof MicRecorderError) void nativeAsr.reportMicFailure?.(error.reason);
+      setDictationNotice({
+        text: error instanceof MicRecorderError
+          ? t(`dictation.${error.reason}`)
+          : t('dictation.failed').replace('{reason}', error instanceof Error ? error.message : String(error)),
+      });
+    }
+  }, [dictationPhase, nativeAsr, stopAndTranscribeDictation, t]);
+
+  const openModelSettings = () => {
+    try { sessionStorage.setItem('openfilm.settings.card', 'local'); } catch { /* ignore */ }
+    desktopBridge()?.openSettings?.('models');
+  };
   const stopping = (active || resumeWaiting) && !followUpFilled;
   /** skills named with the Skills button or `/` (each pill turns into the skill's name, its SKILL.md after the message) */
   const [skillRefs, setSkillRefs] = React.useState<PromptReference[]>([]);
@@ -491,21 +706,72 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     return state === 'pending' || state === 'failed' ? state : null;
   }, [attachmentOf]);
   const opensPill = React.useCallback((pill: PromptReference) => isAttachmentPill(pill.id), []);
+  /* no996-editor: the host page catches drops the frame cannot see and hands the
+     files over; this is where they join the composer. Host never fires our
+     drop/dragleave, so clear pageDropping here or "松手即可附上" sticks. */
+  React.useEffect(() => {
+    const host = window as unknown as { __no996AttachFiles?: (files: File[]) => void };
+    host.__no996AttachFiles = (files: File[]) => {
+      setPageDropping(false);
+      if (files?.length) attachFiles(files);
+    };
+    return () => { host.__no996AttachFiles = undefined; };
+  }, [attachFiles]);
+
   /** what the card takes from a drag: files from the disk, Studio's things */
   const showsDropCaret = React.useCallback(
     (data: DataTransfer) => transferHasStudioRefs(data) || [...data.types].includes('Files'),
     [],
   );
 
+  /* no996-editor: take a file anywhere in this page.
+     Embedded in a host window there is often no drop target but this composer, and the "素材丢这里" box was text
+     that accepted nothing — every other pixel showed the system's "no entry" cursor. The composer keeps its own
+     handler (it knows where the caret is); this one catches the rest and puts the pill at the pointer. */
+  React.useEffect(() => {
+    /* no996-editor: `types` is not reliable for a drag that starts outside the
+       app (an OS file drag can reach `dragover` with an empty list), and a page
+       that does not preventDefault on dragover is refused outright — the cursor
+       stays at "no entry" and no drop follows. So accept the hover, then decide
+       on drop by what actually arrived. */
+    const hasFiles = (data: DataTransfer | null) => Boolean(data && (data.files?.length || [...data.types].includes('Files')));
+    const over = (event: DragEvent) => {
+      if (!event.dataTransfer) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+      setPageDropping(true);
+    };
+    const leave = (event: DragEvent) => {
+      /* only when the pointer leaves the window: a drag between children also fires dragleave */
+      if (event.relatedTarget) return;
+      setPageDropping(false);
+    };
+    const letGo = (event: DragEvent) => {
+      setPageDropping(false);
+      if (!hasFiles(event.dataTransfer) || event.defaultPrevented) return;
+      event.preventDefault();
+      attachFiles(filesFromTransfer(event.dataTransfer), { x: event.clientX, y: event.clientY });
+      composerRef.current?.focus();
+    };
+    const end = () => { setPageDropping(false); };
+    document.addEventListener('dragover', over);
+    document.addEventListener('dragleave', leave);
+    document.addEventListener('drop', letGo);
+    document.addEventListener('dragend', end);
+    return () => {
+      document.removeEventListener('dragover', over);
+      document.removeEventListener('dragleave', leave);
+      document.removeEventListener('drop', letGo);
+      document.removeEventListener('dragend', end);
+    };
+  }, [attachFiles]);
+
   /* ── the @ menu: this moment in Studio, and the project's files (asked for when the menu opens) ── */
   const [mentionFiles, setMentionFiles] = React.useState<Array<{ path: string; kind: string; size: number }>>([]);
   const loadMentionFiles = React.useCallback(() => {
-    /* every file of the project: its media of any kind, its pages, and what else is in its folder (an agent's brief, a
-       picture it wrote at the top: people, 2026-12-02, could not find a file their agent had made) */
     void app.projectFiles().then((listing) => setMentionFiles([
-      ...(listing.files ?? []),
+      ...(listing.files ?? []).filter((f) => ['image', 'video', 'audio'].includes(f.kind)),
       ...(listing.pages ?? []).map((p) => ({ ...p, kind: 'mg' })),
-      ...(listing.others ?? []),
     ])).catch(() => {});
   }, []);
   /** Studio's things become this message's pills (what each points at is kept by its pill's id) */
@@ -525,6 +791,47 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     });
     return pills;
   }, []);
+  /* no996-editor: attach the current conversation on open/switch so context usage
+     and real model/thinking options populate without waiting for a user prompt. */
+  const resumeSessionId = shownSessionItem?.agentSessions?.[agent] ?? null;
+  const ownAgentPrefs = shownSessionItem?.agentPrefs?.[agent];
+  const hasOwnAgentPrefs = Boolean(ownAgentPrefs && Object.keys(ownAgentPrefs).length > 0);
+  React.useEffect(() => {
+    if (!sessionId) return undefined;
+    let cancelled = false;
+    void attachLocalAgentSession({
+      projectId: projectKey,
+      conversation: sessionId,
+      resume: resumeSessionId,
+      agent,
+      cwd: project.path,
+      meta: { projectId: project.id, sessionId },
+      onOptions: (options) => {
+        if (cancelled || !options) return;
+        useLocalAgents.getState().noteOptions(agent, options, { syncPrefs: hasOwnAgentPrefs ? 'missing' : true });
+        if (agent === 'deepseek' && ownAgentPrefs) {
+          const ordered = options.filter((o) => o.category === 'model' || o.category === 'thought_level');
+          const pushOwn = async () => {
+            let latest = options;
+            for (const opt of ordered) {
+              const wanted = ownAgentPrefs[opt.id];
+              const current = latest.find((o) => o.id === opt.id)?.currentValue;
+              if (wanted === undefined || wanted === current) continue;
+              const updated = await applyLiveSessionOption(agent, opt.id, wanted, { projectId: projectKey, conversation: sessionId });
+              if (cancelled) return;
+              if (updated?.length) {
+                latest = updated;
+                useLocalAgents.getState().noteOptions(agent, updated, { syncPrefs: 'missing' });
+              }
+            }
+          };
+          void pushOwn();
+        }
+      },
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [project.id, project.path, projectKey, sessionId, resumeSessionId, agent, hasOwnAgentPrefs, ownAgentPrefs]);
+
   /* how full the agent's context is in this conversation: said only once it is nearly full */
   const agentContext = useAgentContext(projectKey, sessionId, agent);
   const [contextNoticeOff, setContextNoticeOff] = React.useState<string | null>(null);
@@ -561,14 +868,9 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     setSkillRefs((list) => (list.some((p) => p.id === pill.id) ? list : [...list, pill]));
     return pill;
   }, [skillWords]);
-  const pickSkill = React.useCallback((skill: PickedSkill, say?: string) => {
+  const pickSkill = React.useCallback((skill: PickedSkill) => {
     const pill = skillPill(skill);
-    requestAnimationFrame(() => {
-      composerRef.current?.insertReference(pill);
-      /* one of what to say to it, from its page in the Community: after it, for the person to send */
-      if (say) composerRef.current?.insertText(` ${say}`);
-      composerRef.current?.focus();
-    });
+    requestAnimationFrame(() => { composerRef.current?.insertReference(pill); composerRef.current?.focus(); });
   }, [skillPill]);
   /* the skills a message can name: OpenFilm's, and of the agent's own those it has (let in, or all when it cannot be told) */
   const nameableSkills = React.useMemo(() => [
@@ -579,7 +881,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
   const newConversation = React.useRef<() => void>(() => {});
   React.useEffect(() => app.onUseSkill?.((skill) => {
     if (skill.newConversation) newConversation.current();
-    pickSkill(skill, skill.say);
+    pickSkill(skill);
   }), [pickSkill]);
   /* a skill added from the examples (AddSkillDialog, at the chat's root), or turned on or off in them: the list read
      again, and the agents' sessions take it up; "make one with the agent" there: its message put in the composer */
@@ -625,30 +927,6 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
           select: () => takeStudioRefs(picked),
         }],
       },
-      /* the project's parts (a film's timelines): referenced in the message (only referenced), or all */
-      ...(parts ? [{
-        id: 'parts',
-        groupLabel: parts.words.group,
-        items: [
-          ...parts.tabs.map((tab) => {
-            const pill: PromptReference = { id: fileReferenceId(tab.file), kind: 'file', label: tab.label };
-            return {
-              id: `part:${tab.id}`, kind: 'file' as const, label: tab.label, keywords: [tab.file],
-              ...(tab.state ? { detail: t(tab.state === 'writing' ? 'parts.writing' : 'parts.unseen') } : tab.aim === 'held' ? { detail: t('parts.held') } : tab.id === parts.shown ? { detail: t('parts.shown') } : {}),
-              select: () => { setFileRefs((list) => (list.some((p) => p.id === pill.id) ? list : [...list, pill])); return pill; },
-            };
-          }),
-          {
-            id: 'part:all', kind: 'file' as const, label: parts.words.all, detail: parts.tabs.map((tab) => tab.label).join(' · '), describes: true,
-            keywords: ['all', ...parts.tabs.map((tab) => tab.label)],
-            select: () => {
-              const pills: PromptReference[] = parts.tabs.map((tab) => ({ id: fileReferenceId(tab.file), kind: 'file', label: tab.label }));
-              setFileRefs((list) => [...list, ...pills.filter((pill) => !list.some((p) => p.id === pill.id))]);
-              return pills;
-            },
-          },
-        ],
-      }] : []),
       {
         id: 'asset',
         groupLabel: t('mention.groupAssets'),
@@ -662,59 +940,37 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
         }),
       },
       /* the skills, each the pill the Skills button makes: after the files, which people reach for most and which stop
-         at 20. Every one, uncut: an agent's own can be a hundred or more, and a person may not remember the name to type.
-         Each its name over what it does, with where it comes from when not OpenFilm's or the person's (this project's,
-         the agent's own); typing finds one (the search line says so), and Manage skills at the foot opens the person's
-         skills and those to add */
+         at 20. Every one, uncut: an agent's own can be a hundred or more, and a person may not remember the name to type */
       {
         id: 'skills',
         groupLabel: t('skills.button'),
         limit: Infinity,
         /* `/` names a skill; `@` points at things */
         trigger: '/',
-        search: t('skills.search'),
-        detailed: true,
-        footer: { id: 'skills:manage', label: t('skills.manage'), run: () => app.showExamples?.({ kind: 'community', tab: 'skills' }) },
         items: nameableSkills.map((skill) => {
           const words = skillWords(skill.name, skill.description);
-          const badge = !('source' in skill) ? t('skills.badgeAgent') : skill.source === 'project' ? t('skills.badgeProject') : undefined;
           return {
             id: skillReferenceId(skill.name),
             kind: 'skill' as const,
             label: words.title,
-            /* what it does, under its name */
+            /* what it does, cut to the row */
             ...(words.summary ? { detail: words.summary, describes: true } : {}),
-            ...(badge ? { badge } : {}),
             keywords: [skill.name],
             select: () => skillPill(skill),
           };
         }),
       },
     ];
-  }, [selection, mentionFiles, nameableSkills, skillWords, skillPill, t, takeStudioRefs, parts]);
+  }, [selection, mentionFiles, nameableSkills, skillWords, skillPill, t, takeStudioRefs]);
+  const onMentionOpen = React.useCallback(() => {
+    loadMentionFiles();
+    if (editingHost.openfilmHost?.name === 'DSH') void reloadSkills();
+  }, [loadMentionFiles, reloadSkills]);
   const onComposerChange = React.useCallback((state: PromptEditorState) => {
     latestDraft.current = state.text;
     setFollowUp(state.text);
     setFollowUpRefs(state.references);
   }, []);
-  /* the tabs say where this conversation is, all the time (lib/part-tabs setPartAim; River, 2026-12-04: mark the
-     timeline the agent is on in its tab, not in the chat): the parts it holds, whatever the person looks at
-     (they may browse other timelines while it changes one) and whatever the message references (River, 2026-12-08:
-     "在对话中引用（这个不切换，单纯引用而已）") */
-  const aimWho = agentWho(agent);
-  const aimMark = aimWho.mark ? JSON.stringify(aimWho.mark) : '';
-  /* what its last turn that changed a part changed: held by a conversation with none on record (its turns ran before
-     the tabs kept one, or in another window; River saw an old conversation's timeline dashed, 2026-12-04) */
-  const lastChanged = partsLastChanged(parts, turns as ReadonlyArray<Turn & TurnFileChanges & { changesUndone?: boolean }>).map((tab) => tab.id).join('\n');
-  React.useEffect(() => {
-    app.setPartAim?.(!parts ? null : {
-      by: { conversation: sessionId, agent: aimWho.agent, ...(aimMark ? { mark: JSON.parse(aimMark) } : {}) },
-      ...(lastChanged ? { last: lastChanged.split('\n') } : {}),
-    });
-  }, [Boolean(parts), sessionId, aimWho.agent, aimMark, lastChanged]); // eslint-disable-line react-hooks/exhaustive-deps
-  React.useEffect(() => () => app.setPartAim?.(null), []);
-  /* the parts each message sent was for, by its turn: they are what its conversation holds as it begins */
-  const partsOfTurn = React.useRef(new Map<string, string[]>());
 
   /* A reference from Studio or the conversation becomes a pill where the cursor is. */
   const insertReference = React.useCallback((pill: PromptReference) => {
@@ -748,11 +1004,25 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
 
   /* a question Studio wrote for the person (an example's "Explain how it's made"): in the composer, for them to send */
   React.useEffect(() => app.onAsk?.((request) => {
-    const pills = takeStudioRefs(request.refs);
+    const conversation = shownSession.current;
     requestAnimationFrame(() => {
-      composerRef.current?.setText(request.text);
-      composerRef.current?.insertReferences(pills);
-      composerRef.current?.focus();
+      const editor = composerRef.current;
+      if (!editor || shownSession.current !== conversation) return;
+      const isDsh = !!(window as unknown as { openfilmNative?: { hostPrefs?: unknown } }).openfilmNative?.hostPrefs;
+      if (!isDsh) {
+        editor.setText(request.text);
+        editor.insertReferences(takeStudioRefs(request.refs));
+        editor.focus();
+        return;
+      }
+      let result = editor.appendExternalDraft(request.text, false);
+      if (result === 'occupied') {
+        const zh = document.documentElement.lang.toLowerCase().startsWith('zh');
+        if (!window.confirm(zh ? '聊天框已有草稿。将新请求追加到现有草稿？取消会保留原文。' : 'The composer already has a draft. Append this request? Cancel keeps your existing draft.')) return;
+        if (shownSession.current !== conversation) return;
+        result = editor.appendExternalDraft(request.text, true);
+      }
+      if (result === 'inserted' && request.refs.length) editor.insertReferences(takeStudioRefs(request.refs));
     });
   }), [takeStudioRefs]);
 
@@ -801,10 +1071,6 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
       else if (file.previewUrl) setOpenedFile({ name: file.name, kind: file.kind, url: file.previewUrl, ...(file.mediaType ? { mediaType: file.mediaType } : {}) });
       return;
     }
-    /* a part's own file (a timeline's film, named with @): that part shown */
-    const path = fileReferencePath(pill.id);
-    const part = path ? partsNow.current?.tabs.find((tab) => tab.file === path) : null;
-    if (part) { app.showPart?.(part.id); return; }
     const ref = refFromPill(pill);
     if (ref) app.showInStudio(ref);
   }, [attachmentOf]);
@@ -905,10 +1171,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
       conversation?: string; by?: LocalAgentId; origin?: 'background'; recovery?: ChatTurn; message?: ChatMessage; handoff?: boolean;
     } = {},
   ): { turn: LocalAgentTurn; meta: LocalAgentTurnMeta; prefs: Record<string, unknown>; ready: Promise<boolean>; markSent: () => void } {
-    /* a turn running in this conversation stops; another conversation's goes on, both writing the project at once
-       (Studio's journal tells whose each write is). Stopping every turn of the project, a message in a new
-       conversation stopped the other's turn under it (a real Codex run, 2026-12-04) */
-    const previous = origin ? [] : runningLocalTurns(projectKey).filter((entry) => entry.id !== id && entry.sessionId === conversation);
+    const previous = origin ? [] : runningLocalTurns(projectKey).filter((entry) => entry.id !== id);
     const stopped = previous.map((entry) => waitForRunningLocalTurn(entry.id));
     for (const entry of previous) {
       if (resumeRequests.current.delete(entry.id)) renderResume();
@@ -972,7 +1235,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
        what it changed in them is kept with it and shown under its reply. The turn settles first: comparing the files
        is not worth keeping the person waiting for */
     const ready = Promise.all([...stopped, fileComparisons.current.get(id)])
-      .then(() => app.chat.snapshot(project.path, id, Boolean(recovery), sessionId)).then(() => true, () => false);
+      .then(() => app.chat.snapshot(project.path, id, Boolean(recovery))).then(() => true, () => false);
     /* kept as it goes, not only once it ends: the app closed (or crashed) on a turn, it is still there, read back as
        interrupted, what it did so far shown and the next message going on from there */
     let keeping: ReturnType<typeof setTimeout> | null = null;
@@ -1045,7 +1308,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
           images,
           turn,
           options: prefs,
-          meta,
+          meta: editingHost.openfilmHost?.name === 'DSH' && skills?.length ? { ...meta, filmSkillIds: skills } : meta,
           onOptions: (options) => useLocalAgents.getState().noteOptions(agent, options),
           /* Studio's note in the message reached the agent: Studio counts it told (lib/studio-film keptNote) */
           onStarted: said,
@@ -1094,25 +1357,8 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     notesOfUndo.undone(sessionId, entry.agent ?? agent);
     const names = (list: string[]): string => list.slice(0, 3).join(', ') + (list.length > 3 ? ` (+${list.length - 3})` : '');
     const kept = done.kept ?? [];
-    /* files the turn made that another file names now (another timeline's film, a page, the canvas): left there */
-    const used = done.used ?? [];
-    /* files another conversation's turn may have written too, while this one ran (Studio's journal could not tell):
-       left as they are, and said (none of them is in `used`: Studio leaves them out of what it takes back) */
-    const shared = done.shared ?? [];
-    /* all of it said, one after another: a file kept said alone hid another that another conversation may have
-       written too (bench, 2026-12-07) */
-    const told = [
-      ...(kept.length ? [t('undo.kept').replace('{names}', names(kept))] : []),
-      ...(used.length ? [t('undo.used').replace('{names}', names(used))] : []),
-      ...(shared.length ? [t('undo.shared').replace('{names}', names(shared))] : []),
-    ];
-    const lead = done.missed.length ? t('undo.missed').replace('{names}', names(done.missed)) : told.length ? t('undo.done') : null;
-    /* no space after a full-width full stop (Chinese, Japanese) */
-    setFollowUpError(lead ? [lead, ...told].reduce((all, line) => `${all}${/[。！？]$/.test(all) ? '' : ' '}${line}`) : null);
-    putInComposer(entry.promptDisplay ?? { text: entry.prompt, references: [] });
-  };
-  /** A message's words back in the composer, its pills too (a file brought in is not kept: its pill goes). */
-  const putInComposer = (display: NonNullable<Turn['promptDisplay']>) => {
+    setFollowUpError(done.missed.length ? t('undo.missed').replace('{names}', names(done.missed)) : kept.length ? t('undo.kept').replace('{names}', names(kept)) : null);
+    const display = entry.promptDisplay ?? { text: entry.prompt, references: [] };
     const studio = new Map<string, Reference>();
     const files: PromptReference[] = [];
     const named: PromptReference[] = [];
@@ -1131,6 +1377,24 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
   };
   const undoNow = React.useRef(undoTurn);
   undoNow.current = undoTurn;
+  /**
+   * Undo what an earlier turn changed in the files, the turn kept in the conversation (its file list's Undo these
+   * changes): Studio takes back that turn's changes, keeping what changed since, as for the last turn.
+   */
+  const revertTurn = async (entry: ProjectVersion): Promise<void> => {
+    const done = await app.chat.undo?.(project.path, entry.assetId).catch(() => null);
+    if (!done?.ok) { setFollowUpError(done?.code === 'failed' ? t('undo.failed').replace('{error}', done.error ?? '') : t('undo.gone')); return; }
+    setTurns((list) => list.map((item) => (item.id === entry.assetId ? { ...item, undoable: false, changesUndone: true } : item)));
+    notesOfUndo.reverted(sessionId, entry.agent ?? agent, (entry.fileChanges ?? []).map((f) => f.path));
+    const names = (list: string[]): string => list.slice(0, 3).join(', ') + (list.length > 3 ? ` (+${list.length - 3})` : '');
+    const kept = done.kept ?? [];
+    setFollowUpError(done.missed.length ? t('undo.missed').replace('{names}', names(done.missed)) : kept.length ? t('undo.kept').replace('{names}', names(kept)) : null);
+  };
+  const revertNow = React.useRef(revertTurn);
+  revertNow.current = revertTurn;
+  const [revertAsk, setRevertAsk] = React.useState<ProjectVersion | null>(null);
+  const onRevert = React.useMemo(() => (active ? null : (entry: ProjectVersion) => setRevertAsk(entry)), [active]);
+  React.useEffect(() => { if (active) setRevertAsk(null); }, [active]);
   /* the last turn's Undo, for the conversation shown and none running: asked on the composer first */
   const [undoAsk, setUndoAsk] = React.useState<ProjectVersion | null>(null);
   const onUndo = React.useMemo(() => (
@@ -1146,28 +1410,23 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     /* a fork's agent has no session of it yet: told what was said in it so far, as a session not taken up again is */
     const soFar = (text: string) => (session?.forkedFrom && !agentSession
       ? withConversationSoFar(loadLocalAgentTurns(projectKey, conversation).filter((x) => x.turn.id !== id), text) : text);
-    const skillNames = pagesToSend(message.skills, session?.skillsGiven, by, agentSession);
+    const managedSkills = editingHost.openfilmHost?.name === 'DSH';
+    const skillNames = managedSkills ? [] : pagesToSend(message.skills, session?.skillsGiven, by, agentSession);
     const skillTexts = skillNames.length ? (app.skills?.texts(project.path, by, skillNames).catch(() => []) ?? Promise.resolve([])) : Promise.resolve([]);
     if (skillNames.length) touchSession(conversation, (s) => ({ skillsGiven: givenAfter(s.skillsGiven, by, agentSession, skillNames) }));
-    /* the parts it is for (lib/part-tabs), its conversation's from now on, and the one Studio shows (lib/shown-part):
-       told when either is another than at the last message */
-    if (message.parts?.length) {
-      partsOfTurn.current.set(id, message.parts);
-      if (partsOfTurn.current.size > 50) partsOfTurn.current.delete(partsOfTurn.current.keys().next().value!);
-    }
-    const folderOf = (file: string) => file.replace(/[^/]*$/, '');
-    const meantFolders = (message.parts ?? []).map((part) => partsNow.current?.tabs.find((tab) => tab.id === part)?.file).filter((file): file is string => file !== undefined).map(folderOf);
-    const shown = partsNote({ shown: session?.studioShown, meant: session?.studioMeant }, meantFolders, app.shownPart?.() ?? '');
-    if (shown.keep.shown !== (session?.studioShown ?? '') || (shown.keep.meant ?? []).join('\n') !== (session?.studioMeant ?? []).join('\n')) {
-      touchSession(conversation, () => ({ studioShown: shown.keep.shown, studioMeant: shown.keep.meant }));
-    }
+    /* what the person turned on or off since the conversation's last message: told with this one (lib/plugin-switches) */
+    const switched = managedSkills ? Promise.resolve('') : (app.skills?.list(project.path, by).then((listing) => {
+      const { note, keep } = switchesNote(loadSessions(projectKey).find((s) => s.id === conversation)?.openfilmSkills, listing.openfilm);
+      touchSession(conversation, () => ({ openfilmSkills: keep }));
+      return note;
+    }) ?? Promise.resolve('')).catch(() => '');
     /* each finished by its workbench as it is sent (an example's folder fetched) */
     const completed = refs.length && app.completeInStudio ? app.completeInStudio(refs).catch(() => refs) : Promise.resolve(refs);
-    const prepared = completed.then((ready) => Promise.all([referencePictures(ready, { project: project.path, turnId: id }), skillTexts, keptNote(project.id, conversation)])
-      .then(async ([{ pictures, images }, skills, kept]) => ({
-        text: soFar(instruction + studioReferencesText(ready, { pictures }) + shown.note + kept.text + notesOfUndo.take(conversation, by) + skills.map((s) => `\n\n${s.text}`).join('')),
+    const prepared = completed.then((ready) => Promise.all([referencePictures(ready, { project: project.path, turnId: id }), skillTexts, keptNote(project.id, conversation), switched])
+      .then(async ([{ pictures, images }, skills, kept, switches]) => ({
+        text: soFar(instruction + studioReferencesText(ready, { pictures }) + kept.text + notesOfUndo.take(conversation, by) + switches + skills.map((s) => `\n\n${s.text}`).join('')),
         images: [...images, ...await attachedPictures(files, PROMPT_PICTURES_MAX - images.length)],
-        skills: skills.map((s) => s.name),
+        skills: managedSkills ? message.skills : skills.map((s) => s.name),
         said: kept.said,
       })));
     if (conversation === shownSession.current) thread.scrollToBottom({ smooth: true });
@@ -1175,6 +1434,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
   }
 
   function submitFollowUp(): void {
+    if (requested || !sessionId || !followUpFilled) return;
     if (!latestDraft.current.trim() || !chatRestored || !navigator.onLine) return;
     const attached = attachmentsInText(composerFiles.files, followUpRefs);
     const blocker = attachmentBlocker(attached, t);
@@ -1195,15 +1455,12 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     }).trim();
     if (!instruction) return;
 
-    /* the parts it is for: where the conversation is as the tabs say it (one referenced is only referenced) */
-    const meant = parts?.tabs.filter((tab) => tab.aim).map((tab) => tab.id) ?? [];
     const message: ChatMessage = {
       id: makeLocalAgentTurnId(), sessionId, agent, instruction,
       display: buildPromptDisplay(followUp, followUpRefs.map(sentPill)),
       refs: used.filter(Boolean),
       skills: activatedSkillIds(followUpRefs),
       files: attached.map(({ file: _file, previewUrl: _preview, ...kept }) => kept),
-      ...(meant.length ? { parts: meant } : {}),
     };
     setFollowUpError(null);
     if (assetsOverlay) app.setAssetsOpen(false);
@@ -1216,59 +1473,10 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     setSkillRefs([]);
     const otherDraftFiles = new Set([...drafts.current.values()].flatMap((draft) => draft.references.map((pill) => pill.id)));
     const files = composerFiles.take(attached.map((f) => f.id), otherDraftFiles);
-    /* a turn of the conversation running (or messages waiting there): it waits its turn, and stops nothing */
-    if (runningLocalTurns(projectKey).some((entry) => entry.sessionId === sessionId) || queued.list(projectKey).some((q) => q.conversation === sessionId)) {
-      queued.add(projectKey, sessionId, message.id, { message, files });
-      queued.release(projectKey, sessionId);
-      return;
-    }
     void sendMessage(message, files);
   }
 
-  /* what waits in this project's conversations, the first of each sent as the turn before it ends */
-  const queueVersion = React.useSyncExternalStore(queued.subscribe, queued.version, queued.version);
-  const waitingHere = React.useMemo(() => queued.list(projectKey).filter((q) => q.conversation === sessionId), [queueVersion, projectKey, sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
-  const queueHeld = queued.held(projectKey, sessionId);
-  /** One waiting sent now: the conversation's turn running stops for it (openTurn), what else waits goes on after it. */
-  const sendQueuedNow = (id: string) => {
-    const q = queued.remove(projectKey, id);
-    if (!q) return;
-    queued.release(projectKey, q.conversation);
-    void sendMessage(q.item.message, q.item.files);
-  };
-  /** One waiting taken back into the composer to change: its words and pills, the files it brought back with them. */
-  const takeQueuedBack = (id: string) => {
-    const q = queued.remove(projectKey, id);
-    if (!q) return;
-    const { message, files } = q.item;
-    const paths = files.filter((f) => f.path).map((f) => f.path!);
-    if (!latestDraft.current.trim()) putInComposer(message.display ?? { text: message.instruction, references: [] });
-    else composerRef.current?.insertText(`\n${queuedWords(message.instruction)}`);
-    requestAnimationFrame(() => {
-      const added = paths.length ? composerFiles.addPaths(paths) : [];
-      if (added.length) composerRef.current?.insertReferences(added.map(attachmentPill));
-    });
-  };
-
   const allRunning = useRunningLocalTurns();
-  /* a conversation's turn ended: the first message waiting there goes, unless the turn was stopped or failed */
-  React.useEffect(() => {
-    if (!chatRestored) return;
-    const busy = new Set(runningLocalTurns(projectKey).map((entry) => entry.sessionId));
-    for (const q of queued.takeReady(projectKey, busy)) void sendMessage(q.item.message, q.item.files);
-  }, [allRunning, queueVersion, chatRestored]); // eslint-disable-line react-hooks/exhaustive-deps
-  /* Studio told which turns run, each in its project, with its conversation and agent: the parts Studio's journal says
-     a turn writes show its agent's mark (lib/part-tabs) */
-  React.useEffect(() => {
-    app.setTurnsRunning?.(allRunning.map((r) => {
-      const session = (r.projectId === projectKey ? sessions : loadSessions(r.projectId)).find((s) => s.id === r.sessionId);
-      const meant = partsOfTurn.current.get(r.id);
-      return {
-        project: r.projectId, turn: r.id, conversation: r.sessionId, title: session?.title || r.prompt.replace(/\s+/g, ' ').trim().slice(0, 80),
-        ...agentWho(r.agent), at: r.startedAt, ...(meant?.length ? { parts: meant } : {}),
-      };
-    }));
-  }, [allRunning, sessions, projectKey, agentWho]);
   const runningHere = React.useMemo(() => allRunning.filter((r) => r.projectId === projectKey), [allRunning, projectKey]);
   const running = React.useMemo(() => new Set(runningHere.map((r) => r.sessionId)), [runningHere]);
   /* those waiting on the person's answer (a question, a permission): the sidebar's light says so */
@@ -1280,8 +1488,13 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     && !followUpFilled);
   const canContinue = continuing && chatRestored && online && Boolean(running.has(sessionId) || asset?.unsent
     || !nativeRecovery || shownSessionItem?.agentSessions?.[agent]);
-  const sendLabel = t(stopping ? 'composer.stopTask' : continuing ? 'composer.continueTask' : running.has(sessionId) ? 'composer.queueFollowUp' : 'project.sendFollowUp');
   const canSend = followUpFilled && chatRestored && online;
+  const zhComposer = locale.toLowerCase().startsWith('zh');
+  const sendWait = editingHost.openfilmHost?.name === 'DSH' && !stopping
+    ? !online ? (zhComposer ? '网络未连接，草稿已保留' : 'Offline. Draft retained.')
+      : !chatRestored ? (zhComposer ? '正在连接剪辑对话，草稿已保留' : 'Connecting to the conversation. Draft retained.') : null
+    : null;
+  const sendLabel = sendWait ?? t(stopping ? 'composer.stopTask' : continuing ? 'composer.continueTask' : 'project.sendFollowUp');
   const continueTask = () => {
     if (!asset || !canContinue || resumeRequests.current.has(asset.id)) return;
     const restart = () => {
@@ -1327,38 +1540,6 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     composerRef.current?.setText(latestDraft.current, draft?.references);
     setSessionId(id);
   };
-  /* what a timeline's tab asks of the chat (lib/part-tabs askChat): name it in the message being written, show the
-     conversation of a turn that wrote it, or take that turn's changes back, asked on the composer as its footer's Undo
-     is, in its conversation */
-  const switchNow = React.useRef(switchSession);
-  switchNow.current = switchSession;
-  const attachNow = React.useRef(attachConversationTarget);
-  attachNow.current = attachConversationTarget;
-  const [undoFromTab, setUndoFromTab] = React.useState<string | null>(null);
-  React.useEffect(() => app.onPartAsk?.((ask) => {
-    if (ask.kind === 'mention') {
-      const tab = partsNow.current?.tabs.find((x) => x.id === ask.part);
-      if (!tab) return;
-      app.setChatOpen(true);
-      attachNow.current({ kind: 'file', path: tab.file, label: tab.label });
-      return;
-    }
-    if (!loadSessions(projectKey).some((s) => s.id === ask.conversation)) return;
-    app.setChatOpen(true);
-    switchNow.current(ask.conversation);
-    if (ask.kind === 'undo') setUndoFromTab(ask.turn);
-  }), [projectKey]);
-  React.useEffect(() => {
-    if (!undoFromTab || sessionId !== shownSession.current) return;
-    const at = opLog.findIndex((entry) => entry.assetId === undoFromTab);
-    if (at < 0) return;
-    setUndoFromTab(null);
-    const entry = opLog[at]!;
-    if (entry.changesUndone || !entry.undoable) { setFollowUpError(t('undo.gone')); return; }
-    /* only a conversation's last turn is undone (River, 2026-12-04: only the latest message has an Undo button) */
-    if (at !== opLog.length - 1) { setFollowUpError(t('undo.notLast')); return; }
-    onUndo?.(entry);
-  }, [undoFromTab, opLog, sessionId, onUndo, t]);
   /* a new conversation is only shown, not kept: it is on the list (here, the sidebar's, on disk) once a message is sent
      in it (touchSession) */
   const createSession = () => {
@@ -1390,7 +1571,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     const forked = forkConversation(session, chatTurns(projectKey), { id: fresh.id, now: fresh.createdAt,
       title: title ?? forkTitle(session.title || t('project.untitledSession'), t('projectMenu.forkTitle')) });
     for (const entry of forked.turns) putChatTurn(projectKey, entry);
-    updateSessions(projectKey, (list) => [forked.session as ProjectSessionItem, ...list]);
+    setSessions((list) => { const out = [forked.session as ProjectSessionItem, ...list]; saveSessions(projectKey, out); return out; });
     switchSession(fresh.id);
     composerRef.current?.focus();
   };
@@ -1409,7 +1590,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     const deleting = app.chat.deleteSession(projectKey, id);
     drafts.current.delete(id);
     dropChatTurns(projectKey, id);
-    updateSessions(projectKey, (list) => list.filter((s) => s.id !== id));
+    setSessions((list) => { const out = list.filter((s) => s.id !== id); saveSessions(projectKey, out); return out; });
     if (shownSession.current === id) createSession();
     void deleting.then(
       (done) => { if (!done.ok) setFollowUpError(t('projectMenu.deleteKept')); },
@@ -1531,28 +1712,9 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
         }`}
       >
         {openedFile ? <AttachmentPreview item={openedFile} onClose={() => setOpenedFile(null)} /> : null}
-        <div className="flex items-end gap-1.5 px-2 py-2.5">
-          {/* Add, at the start of the line as in other agent apps: files and pictures for this message, and what
-              OpenFilm can do more (the Community's plugins and skills) */}
-          <Popover open={addOpen} onOpenChange={setAddOpen} placement="top" align="start" anchorRef={addButtonRef} bare
-            trigger={(
-              <Tooltip label={addOpen ? undefined : t('project.addMenu')}>
-                <button ref={addButtonRef} type="button" aria-haspopup="menu" aria-expanded={addOpen} onClick={() => setAddOpen(!addOpen)} aria-label={t('project.addMenu')}
-                  className={`-my-0.5 flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text)] ${addOpen ? 'bg-[var(--bg-hover)] text-[var(--text)]' : ''}`}>
-                  <Plus size={16} strokeWidth={1.75} />
-                </button>
-              </Tooltip>
-            )}>
-            {/* the popup menu (Studio's globals.css .of-menu) */}
-            <div role="menu" aria-label={t('project.addMenu')} className="of-menu flex w-max min-w-[224px] max-w-[320px] flex-col">
-              {addItem(<Paperclip aria-hidden />, t('project.addAttachment'), () => attachInputRef.current?.click(), attachKeys)}
-              {app.pickFolder ? addItem(<Folder aria-hidden />, t('project.addFolder'), () => void attachFolder()) : null}
-              {/* a skill's mark, as the Library's side draws its skills (River, 2026-12-04: the same mark as the Library's) */}
-              {addItem(<BookOpenText aria-hidden />, t('project.addSkillRef'), () => typeTrigger('/'), '/')}
-              {addItem(<AtSign aria-hidden />, t('project.addReference'), () => typeTrigger('@'), '@')}
-            </div>
-          </Popover>
-          <div className="min-w-0 flex-1">
+        {/* Text starts flush left; tools sit on a single bottom bar inside the card. */}
+        <div className="relative px-3 pt-2.5">
+          <div className={dictationPhase !== 'idle' ? 'pointer-events-none absolute inset-x-3 top-2.5 opacity-0' : 'min-w-0'}>
             <PromptEditor
               ref={composerRef}
               defaultValue=""
@@ -1565,17 +1727,75 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
               revealLabel={t('library.revealReference')}
               removeLabel={t('library.removeReference')}
               placeholder={t(blank ? 'project.composerPlaceholderBlank' : 'project.composerPlaceholder')}
-              minHeight={22}
-              maxHeight={158}
+              minHeight={64}
+              maxHeight={320}
               contentClassName="text-[13.5px] leading-[22px] text-[var(--text)]"
               onPasteFiles={(files) => attachFiles(files)}
               pillState={attachmentState}
               pillOpens={opensPill}
               showsDropCaret={showsDropCaret}
-              mentions={{ providers: mentionProviders, label: t('mention.menu'), onOpen: loadMentionFiles }}
+              mentions={{ providers: mentionProviders, label: t('mention.menu'), onOpen: onMentionOpen }}
             />
           </div>
-          <Tooltip label={sendLabel} shortcut={stopping ? 'Esc' : continuing ? undefined : 'Enter'}>
+          {dictationPhase !== 'idle' ? (
+            <DictationWaveform phase={dictationPhase} minHeight={64} />
+          ) : null}
+        </div>
+        <div className="flex items-center gap-0.5 px-2 pb-2 pt-1">
+          {/* Add: files, folders, / skills, @ references */}
+          <Popover open={addOpen} onOpenChange={setAddOpen} placement="top" align="start" anchorRef={addButtonRef} bare
+            trigger={(
+              <Tooltip label={addOpen ? undefined : t('project.addMenu')}>
+                <button ref={addButtonRef} type="button" aria-haspopup="menu" aria-expanded={addOpen} onClick={() => setAddOpen(!addOpen)} aria-label={t('project.addMenu')}
+                  className={`flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text)] ${addOpen ? 'bg-[var(--bg-hover)] text-[var(--text)]' : ''}`}>
+                  <Plus size={16} strokeWidth={1.75} />
+                </button>
+              </Tooltip>
+            )}>
+            <div role="menu" aria-label={t('project.addMenu')} className="of-menu flex w-max min-w-[224px] max-w-[320px] flex-col">
+              {addItem(<Paperclip aria-hidden />, t('project.addAttachment'), () => attachInputRef.current?.click(), attachKeys)}
+              {app.pickFolder ? addItem(<Folder aria-hidden />, t('project.addFolder'), () => void attachFolder()) : null}
+              {addItem(<Blocks aria-hidden />, t('project.addSkillRef'), () => typeTrigger('/'), '/')}
+              {addItem(<AtSign aria-hidden />, t('project.addReference'), () => typeTrigger('@'), '@')}
+            </div>
+          </Popover>
+          <WorkModePill projectId={projectKey} conversation={sessionId} agent={agent} disabled={stopping} />
+          <ContextUsage used={agentContext?.used ?? 0} size={agentContext?.size ?? 0} />
+          <BatchProgressPill disabled={stopping} />
+          <div className="min-w-0 flex-1" />
+          <input
+            ref={attachInputRef}
+            type="file"
+            multiple
+            hidden
+            onChange={(event) => { attachFiles(Array.from(event.target.files ?? [])); event.target.value = ''; }}
+          />
+          {/* Local mic dictation (SenseVoice only); stays on the right with send */}
+          <Tooltip
+            label={
+              dictationPhase === 'recording'
+                ? t('dictation.stop')
+                : dictationPhase === 'transcribing'
+                  ? t('dictation.recognizing')
+                  : t('dictation.start')
+            }
+          >
+            <button
+              type="button"
+              onClick={() => void toggleDictation()}
+              disabled={dictationPhase === 'transcribing'}
+              className={`flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[6px] transition-colors duration-150 ${
+                dictationPhase === 'recording'
+                  ? 'animate-pulse bg-[#ff5a36]/15 text-[#ff5a36]'
+                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]'
+              } disabled:cursor-not-allowed disabled:opacity-60`}
+              aria-label={dictationPhase === 'recording' ? t('dictation.stop') : t('dictation.start')}
+            >
+              {dictationPhase === 'transcribing' ? <Loader2 size={13} className="animate-spin" /> : dictationPhase === 'recording' ? <Square size={12} /> : <Mic size={14} />}
+            </button>
+          </Tooltip>
+          {sendWait && <span role="status" className="min-w-0 truncate text-[11px] text-[var(--text-muted)]" title={sendWait}>{sendWait}</span>}
+          <Tooltip label={sendLabel} shortcut={stopping ? 'Esc' : continuing || sendWait ? undefined : 'Enter'}>
             <button
               type="button"
               onClick={stopping ? () => { if (asset) stopTurn(asset.id); } : continuing ? continueTask : submitFollowUp}
@@ -1584,11 +1804,27 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
               className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[6px] text-[var(--text-muted)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:text-[var(--text-faint)] disabled:hover:bg-transparent"
               aria-label={sendLabel}
             >
-              {stopping ? <Square size={11} fill="currentColor" /> : continuing ? <Play size={13} fill="currentColor" /> : <CornerDownLeft size={14} />}
+              {!stopping && !chatRestored && sendWait && online ? <Loader2 size={13} className="animate-spin" aria-hidden /> : stopping ? <Square size={11} fill="currentColor" /> : continuing ? <Play size={13} fill="currentColor" /> : <CornerDownLeft size={14} />}
             </button>
           </Tooltip>
         </div>
       </div>
+      {dictationNotice ? (
+        <DictationNoticeToast
+          notice={dictationNotice}
+          onClose={() => setDictationNotice(null)}
+          onInstall={dictationNotice.action === 'install' ? () => {
+            void nativeAsr?.install?.();
+            setDictationNotice({ text: t('dictation.installNow') + '…' });
+            openModelSettings();
+          } : undefined}
+          onOpenSettings={dictationNotice.action ? () => {
+            openModelSettings();
+            setDictationNotice(null);
+          } : undefined}
+        />
+      ) : null}
+      {/* Model + assets stay under the card, not in the composer tool row. */}
       <div className="flex items-center gap-0.5 px-0.5">
         <ModelPopover
           placement="top"
@@ -1597,19 +1833,9 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
           prefs={agentPrefs}
           onPick={(id) => keepOnSession(() => ({ agent: id }))}
           onPref={(id, configId, value) => keepOnSession((s) => ({ agentPrefs: { ...s.agentPrefs, [id]: { ...s.agentPrefs?.[id], [configId]: value } } }))}
+          sessionScope={{ projectId: projectKey, conversation: sessionId }}
         />
         <div className="min-w-0 flex-1" />
-        <input
-          ref={attachInputRef}
-          type="file"
-          multiple
-          hidden
-          onChange={(event) => { attachFiles(Array.from(event.target.files ?? [])); event.target.value = ''; }}
-        />
-        {/* the Community is the sidebar's page, where what it has is found and looked after; here a film is made with
-            what was added (skills and connectors from Add, at the start of the line) */}
-        {/* Assets: what this film is made with, at hand beside the chat (its media, and OpenFilm's templates, text, music
-            and effects); the sidebar's Library, where everything the person keeps is looked after, is another place */}
         <Tooltip label={t('project.assets')}>
           <button type="button" onClick={() => app.setAssetsOpen(!assetsOpen)} aria-pressed={assetsOpen} className="openfilm-composer-tool" aria-label={t('project.assets')}>
             <AssetsIcon />
@@ -1629,8 +1855,41 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     return () => window.removeEventListener('keydown', onKey);
   }, [active, asset, resumeWaiting, stopTurn]);
 
+  if (requested) {
+    const zh = document.documentElement.lang.toLowerCase().startsWith('zh');
+    const text = requestError === 'archived'
+      ? (zh ? '该剪辑会话已归档，请在工作区恢复后再打开。' : 'This editing conversation is archived. Restore it in the workspace first.')
+      : requestError === 'missing'
+        ? (zh ? '未找到指定的剪辑会话，不会切换到其他对话。' : 'The requested editing conversation was not found. No other conversation was selected.')
+        : requestError === 'unavailable'
+          ? (zh ? '暂时无法读取指定会话的历史。' : 'The history of the requested conversation is temporarily unavailable.')
+          : (zh ? '正在接回指定的剪辑会话…' : 'Opening the requested editing conversation…');
+    return (
+      <aside className="flex min-h-0 flex-1 items-center justify-center bg-[var(--bg-panel)] p-4" data-no996-editing-request={requestError || 'loading'}>
+        <div role="status" className="flex flex-col items-center gap-3 text-center text-[13px] text-[var(--text)]">
+          {!requestError && <Loader2 size={16} className="animate-spin text-[var(--text-faint)]" />}
+          <span>{text}</span>
+          {requestError && <button type="button" className="rounded-md border border-[var(--border)] px-3 py-1.5" onClick={() => { setRequestError(null); retryRequest(); }}>
+            {zh ? '重试读取历史' : 'Retry reading history'}
+          </button>}
+        </div>
+      </aside>
+    );
+  }
+
   return (
     <ChatProjectContext.Provider value={projectKey}>
+      {pageDropping ? (
+        <div className="pointer-events-none fixed inset-0 z-[60] flex items-center justify-center bg-[rgba(0,0,0,.32)]">
+          <div
+            className="rounded-xl border-2 border-dashed px-6 py-4 text-[13px] font-medium"
+            style={{ borderColor: '#FF6400', color: '#FF6400', background: 'var(--bg-raised)' }}
+          >
+            {t('editor.dropActive')}
+          </div>
+        </div>
+      ) : null}
+
       <PromptPillHoverContext.Provider value={pillHover.hover}>
         <WaitingContext.Provider value={Boolean(localTurn?.state.question || localTurn?.state.permission || spendAsk)}>
           <StickToBottomContext.Provider value={thread}>
@@ -1657,6 +1916,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
                   onRenameSession={onRenameSession}
                   onPinSession={onPinSession}
                   onArchiveSession={onArchiveSession}
+                  onDeleteSession={(id) => { void onDeleteSession(id); }}
                 />, managerSlot.node)}
                 <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
                   {/* the first message well below the session bar, as a chat app opens a conversation; the last well above
@@ -1671,11 +1931,16 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
                     {blank ? (
                       <div ref={thread.contentRef} className="mx-auto w-full max-w-[var(--chat-column)]">
                         <ProjectStarters />
+                        <StarterPrompts
+                          projectId={project.id}
+                          onPick={(text) => { composerRef.current?.setText(text); composerRef.current?.focus(); }}
+                        />
                       </div>
                     ) : (
                       <div ref={thread.contentRef} className="mx-auto w-full min-w-0 max-w-[var(--chat-column)] shrink-0">
                         <PromptPillRevealContext.Provider value={sentPills}>
                           <TurnUndoContext.Provider value={onUndo}>
+                          <TurnRevertContext.Provider value={onRevert}>
                           <ProjectFolderContext.Provider value={projectFolder}>
                             <ConversationMenuProvider key={sessionId} project={project} onAttach={attachConversationTarget}>
                               <LiveConversation
@@ -1688,6 +1953,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
                               />
                             </ConversationMenuProvider>
                           </ProjectFolderContext.Provider>
+                          </TurnRevertContext.Provider>
                           </TurnUndoContext.Provider>
                         </PromptPillRevealContext.Provider>
                       </div>
@@ -1725,7 +1991,15 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
                   {/* what is said apart from the conversation, each a notice on the composer (NoticeCard): Studio's
                       own trouble, the asks waiting on the person, then this conversation's */}
                   {assetsOverlay ? null : banners}
-                  {spendAsk ? <SpendAskCard key={spendAsk.id} ask={spendAsk} /> : null}
+                  {spendAsk ? (
+                    <ComposerCard role="alertdialog" icon={<Coins size={14} />} title={spendAsk.title}
+                      body={spendAsk.body ? <span className="break-words">{spendAsk.body}</span> : undefined}>
+                      <CardActions>
+                        <CardButton weight="quiet" onClick={() => app.asks.answer(spendAsk.id, false)}>{spendAsk.denyLabel}</CardButton>
+                        <CardButton weight="primary" onClick={() => app.asks.answer(spendAsk.id, true)}>{spendAsk.allowLabel}</CardButton>
+                      </CardActions>
+                    </ComposerCard>
+                  ) : null}
                   {localTurn?.state.question ? (
                     <LocalAgentQuestionCard
                       key={localTurn.state.question.requestId}
@@ -1750,6 +2024,15 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
                       {t('undo.description')}
                     </Notice>
                   ) : null}
+                  {revertAsk ? (
+                    <Notice tone="warn" role="alertdialog" title={t('undo.revertTitle')} onClose={() => setRevertAsk(null)}
+                      actions={<>
+                        <CardButton weight="quiet" onClick={() => setRevertAsk(null)}>{t('undo.cancel')}</CardButton>
+                        <CardButton weight="danger" onClick={() => { const entry = revertAsk; setRevertAsk(null); void revertNow.current(entry); }}>{t('undo.confirm')}</CardButton>
+                      </>}>
+                      {t('undo.revertDescription')}
+                    </Notice>
+                  ) : null}
                   {turnError && !closed.has(errorNoticeKey) ? (
                     <Notice tone="error" below onClose={() => close(errorNoticeKey)}
                       actions={<>
@@ -1772,21 +2055,6 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
                   {contextFull ? (
                     <Notice onClose={() => setContextNoticeOff(sessionId)}
                       actions={<CardButton weight="secondary" onClick={onNewSession}>{t('composer.contextFullNew')}</CardButton>}>{t('composer.contextFull')}</Notice>
-                  ) : null}
-                  {waitingHere.length ? (
-                    <div className="flex flex-col gap-2" data-chat-queue="">
-                      {waitingHere.map((q) => (
-                        <Notice key={q.id} actions={<>
-                          <CardButton weight="quiet" onClick={() => takeQueuedBack(q.id)}>{t('composer.queuedTakeBack')}</CardButton>
-                          <CardButton weight="secondary" onClick={() => sendQueuedNow(q.id)}>{t(running.has(sessionId) ? 'composer.queuedSendNow' : 'composer.queuedSend')}</CardButton>
-                        </>}>
-                          <span className="line-clamp-2">
-                            <span className="text-[var(--text-faint)]">{t(queueHeld ? 'composer.queuedHeld' : 'composer.queued')} · </span>
-                            <span className="text-[var(--text)]">{queuedWords(q.item.message.instruction)}</span>
-                          </span>
-                        </Notice>
-                      ))}
-                    </div>
                   ) : null}
                   {editComposerCard}
                 </div>
