@@ -18,7 +18,8 @@ import {
   type LocalAgentSessionInfo,
   type RosterAgent,
 } from '@/lib/desktop-bridge';
-import { applyLiveSessionOption, forgetLocalAgentSessions } from '@/lib/local-agent-run';
+import { forgetLocalAgentSessions } from '@/lib/local-agent-run';
+import { staysWith } from '../lib/conversation-agent.ts';
 
 export type AgentPick = LocalAgentId;
 
@@ -44,9 +45,9 @@ interface LocalAgentStore extends Persisted {
   hydrate(): void;
   refresh(): Promise<void>;
   pick(agent: LocalAgentId): void;
-  setPref(agent: LocalAgentId, configId: string, value: unknown, scope?: { projectId: string; conversation: string }): void;
+  setPref(agent: LocalAgentId, configId: string, value: unknown): void;
   /** The option list a session reported, kept for the menu. */
-  noteOptions(agent: LocalAgentId, options: ConfigOptions | null, opts?: { syncPrefs?: boolean | 'missing' }): void;
+  noteOptions(agent: LocalAgentId, options: ConfigOptions | null): void;
   /** Ask for options without a prompt. `retry` also refreshes an old catalog when the menu opens. */
   ensureOptions(agent: LocalAgentId, opts?: { retry?: boolean }): Promise<void>;
 }
@@ -164,7 +165,7 @@ export function agentOptions(state: Pick<LocalAgentStore, 'options' | 'roster'> 
     const picked = model && state.prefs?.[agent]?.[model.id];
     // Until the new model answers, none of the previous model's effort/speed/context options belong in its menu.
     if (model && picked != null && picked !== model.currentValue) {
-      return options?.filter((o) => o.category === 'model' || o.category === 'mode' || o.category === 'permission' || o.category === 'permissions');
+      return options?.filter((o) => o.category === 'model' || o.category === 'mode' || o.category === 'permissions');
     }
     return options;
   }
@@ -200,11 +201,15 @@ export function shownAgents(roster: RosterAgent[] | null): RosterAgent[] {
   return (roster ?? []).filter((a) => a.shown);
 }
 
-/** The agent the chat uses: the one picked while it is shown and ready, else the first shown one that is ready. */
+/**
+ * The agent the chat uses: the one picked while the chat stays with it (lib/conversation-agent staysWith: ready, or
+ * held up on its own side only, as OpenFilm's while its service cannot be reached), else the first shown one that is
+ * ready.
+ */
 export function currentAgent(state: Pick<LocalAgentStore, 'picked' | 'roster'>): LocalAgentId {
   const shown = shownAgents(state.roster);
   const picked = shown.find((a) => a.id === state.picked);
-  if (picked && ['ready', 'checking', 'waiting'].includes(picked.status) || !state.roster) return state.picked;
+  if (staysWith(picked) || !state.roster) return state.picked;
   return shown.find((a) => a.status === 'ready')?.id ?? picked?.id ?? shown[0]?.id ?? state.picked;
 }
 
@@ -251,7 +256,7 @@ export const useLocalAgents = create<LocalAgentStore>((set, get) => ({
     set({ picked });
     save(get());
   },
-  setPref(agent, configId, value, scope) {
+  setPref(agent, configId, value) {
     const model = agentOptions(get(), agent)?.find((o) => o.category === 'model');
     const before = get().prefs[agent] ?? {};
     const changingModel = model?.id === configId && value !== (before[configId] ?? model.currentValue);
@@ -259,31 +264,11 @@ export const useLocalAgents = create<LocalAgentStore>((set, get) => ({
     const prefs = { ...get().prefs, [agent]: { ...(changingModel ? {} : before), [configId]: value } };
     set({ prefs });
     save(get());
-    if (agent === 'deepseek' && scope) {
-      void applyLiveSessionOption(agent, configId, value, scope).then((updated) => {
-        if (!updated) return;
-        const currentVal = get().prefs[agent]?.[configId];
-        if (currentVal !== undefined && currentVal !== value) return;
-        get().noteOptions(agent, updated, { syncPrefs: true });
-      });
-    }
-    if (get().options[agent]?.some((o) => o.id === configId && o.category === 'model')) void get().ensureOptions(agent);
+    if (model?.id === configId) void get().ensureOptions(agent);
   },
-  noteOptions(agent, options, opts) {
+  noteOptions(agent, options) {
     if (!options) return;
     let prefs = get().prefs;
-    if (opts?.syncPrefs) {
-      const synced: Record<string, unknown> = { ...(prefs[agent] ?? {}) };
-      for (const option of options) {
-        if (opts.syncPrefs === 'missing' && option.id in synced) continue;
-        if (option.currentValue !== undefined && (option.category === 'model' || option.category === 'thought_level')) {
-          synced[option.id] = option.currentValue;
-        } else if (option.category === 'thought_level') {
-          delete synced[option.id];
-        }
-      }
-      prefs = { ...prefs, [agent]: synced };
-    }
     /* Before Cursor's parameterized picker, a model id included effort/speed/context in brackets. Keep that
        selection when replacing the old catalog with the model and its separately configurable parameters. */
     const legacy = agent === 'cursor' && typeof prefs.cursor?.model === 'string' ? /^([^\[]+)\[([^\]]*)\]$/.exec(prefs.cursor.model) : null;

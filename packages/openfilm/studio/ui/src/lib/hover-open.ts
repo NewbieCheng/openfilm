@@ -6,43 +6,39 @@ export const PROJECT_SIDEBAR_WIDTH = 224;
 const OPEN_MS = 120;
 /* the sidebar docked or put away, for every project's page of the window (each tab is a page of its own) */
 const DOCKED_KEY = 'openfilm.project-sidebar.docked';
-const readDocked = (fallback = false) => {
-  try { const value = localStorage.getItem(DOCKED_KEY); return value === null ? fallback : value === '1'; }
-  catch { return fallback; }
-};
+const readDocked = () => { try { return localStorage.getItem(DOCKED_KEY) === '1'; } catch { return false; } };
 const keepDocked = (docked: boolean) => { try { localStorage.setItem(DOCKED_KEY, docked ? '1' : '0'); } catch { /* private window */ } };
 const CLOSE_MS = 220;
 
-const subscribeExternalNavigation = (listener: () => void) => {
-  window.addEventListener('no996:sidebar-state', listener);
-  return () => window.removeEventListener('no996:sidebar-state', listener);
-};
-const externalNavigation = () => (window as Window & { __no996ExternalNavigation?: boolean }).__no996ExternalNavigation === true;
+/*
+ * Docked or put away: one answer for the page. A project's timelines are pages kept in the window together
+ * (lib/navigate keepPages), each with its own sidebar's state: put away in the one in front, it is put away in every
+ * one of them, so the one shown next never brings it back (nor one behind draws it over the page). Another tab's
+ * page is told through storage.
+ */
+let dockedNow: boolean | null = null;
+const dockedTold = new Set<() => void>();
+const dockedGet = () => (dockedNow ??= readDocked());
+function setDocked(next: boolean, keep = true) {
+  if (keep) keepDocked(next);
+  if (next === dockedGet()) return;
+  dockedNow = next;
+  for (const listener of [...dockedTold]) listener();
+}
+const dockedSubscribe = (listener: () => void) => { dockedTold.add(listener); return () => { dockedTold.delete(listener); }; };
+if (typeof window !== 'undefined') window.addEventListener('storage', (event) => { if (event.key === DOCKED_KEY) setDocked(event.newValue === '1', false); });
 
-export function useHoverOpen(opts?: { disabled?: boolean }) {
-  const hostNavigation = React.useSyncExternalStore(subscribeExternalNavigation, externalNavigation, () => false);
-  const external = opts?.disabled === true && hostNavigation;
-  const disabled = opts?.disabled === true;
+export function useHoverOpen() {
   const corner = React.useRef<HTMLDivElement>(null);
   const trigger = React.useRef<HTMLButtonElement>(null);
   const drawer = React.useRef<HTMLElement>(null);
-  // No996 uses one project sidebar. On a wide workbench it starts visible;
-  // an explicit user choice still takes precedence and hover stays disabled.
-  const [mode, setMode] = React.useState<'preview' | 'docked' | null>(() =>
-    readDocked(disabled && typeof window !== 'undefined' && window.innerWidth >= 960) ? 'docked' : null);
-  /* docked or put away in another project's page: the same here */
-  React.useEffect(() => {
-    const sync = (event: StorageEvent) => {
-      if (event.key !== DOCKED_KEY) return;
-      setMode(previous => (event.newValue === '1' ? 'docked' : previous === 'docked' ? null : previous));
-    };
-    window.addEventListener('storage', sync);
-    return () => window.removeEventListener('storage', sync);
-  }, []);
-  // Layout consumers see zero sidebar width without modifying the saved dock
-  // preference. Leaving the embedded surface therefore restores native mode.
-  const open = !external && mode !== null;
-  const docked = !external && mode === 'docked';
+  const docked = React.useSyncExternalStore(dockedSubscribe, dockedGet);
+  /* over the page for a moment (a pointer at the corner), not docked: this page's own */
+  const [previewing, setPreviewing] = React.useState(false);
+  const mode: 'preview' | 'docked' | null = docked ? 'docked' : previewing ? 'preview' : null;
+  /* docked, no preview is left to come back once it is put away */
+  React.useEffect(() => { if (docked) setPreviewing(false); }, [docked]);
+  const open = mode !== null;
   const timer = React.useRef<number | null>(null);
   const hoverSuppressed = React.useRef(false);
   const clear = React.useCallback(() => {
@@ -53,31 +49,29 @@ export function useHoverOpen(opts?: { disabled?: boolean }) {
   const dismiss = React.useCallback(() => {
     clear();
     hoverSuppressed.current = Boolean(corner.current?.matches(':hover'));
-    setMode(null);
+    setPreviewing(false);
   }, [clear]);
   const dismissPreview = React.useCallback(() => {
     clear();
-    setMode(previous => previous === 'preview' ? null : previous);
+    setPreviewing(false);
   }, [clear]);
   const showPreview = () => {
-    if (disabled) return;
     clear();
-    setMode(previous => previous ?? 'preview');
+    if (!dockedGet()) setPreviewing(true);
   };
   const toggle = () => {
-    keepDocked(!docked);
-    if (docked) dismiss();
+    if (docked) { setDocked(false); dismiss(); }
     else {
       clear();
-      setMode('docked');
+      setPreviewing(false);
+      setDocked(true);
     }
   };
   const hover = (event: React.PointerEvent) => {
-    if (disabled) return;
     if (event.pointerType !== 'mouse' || event.buttons || open || hoverSuppressed.current || timer.current !== null) return;
     timer.current = window.setTimeout(() => {
       timer.current = null;
-      if (corner.current?.matches(':hover')) setMode(previous => previous ?? 'preview');
+      if (corner.current?.matches(':hover') && !dockedGet()) setPreviewing(true);
     }, OPEN_MS);
   };
   const leaveCorner = (event: React.PointerEvent) => {
@@ -118,7 +112,7 @@ export function useHoverOpen(opts?: { disabled?: boolean }) {
         tabFrame = requestAnimationFrame(() => { if (!inside(document.activeElement)) dismissPreview(); });
       } else if (event.key === 'Escape' && (!docked || inside(document.activeElement)) && !ownedPanels().length) {
         event.preventDefault();
-        if (docked) keepDocked(false);
+        if (docked) setDocked(false);
         dismiss();
         trigger.current?.focus({ preventScroll: true });
       }
@@ -139,5 +133,5 @@ export function useHoverOpen(opts?: { disabled?: boolean }) {
       window.removeEventListener('blur', dismissPreview);
     };
   }, [open, docked, clear, dismiss, dismissPreview]);
-  return { open, docked, external, corner, trigger, drawer, hover, leaveCorner, showPreview, toggle, dismissPreview, focusFirst };
+  return { open, docked, corner, trigger, drawer, hover, leaveCorner, showPreview, toggle, dismissPreview, focusFirst };
 }
